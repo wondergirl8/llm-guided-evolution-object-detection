@@ -233,6 +233,14 @@ For an evolved candidate from a tagged run, add `--model network_<gene_id>
 --variant_dir fred_runs/<tag>/candidates/models` to the final
 evaluation command. Do not use challenging_test to choose candidates.
 
+For a timed-out YOLO26 final run, repeat the command with its original
+`--name`, `--seed`, `--model`, and `--variant_dir`, plus `--recover`. Recovery
+requires the existing run directory and no completed report. It validates the
+saved training settings, resumes an incomplete `train/weights/last.pt` through
+epoch 50, or scores an already completed `model.pt` without retraining. A
+completed `last.pt` can also be scored when the job stopped before writing
+`model.pt`. Do not use `--weights` for recovery; that starts a new training run.
+
 ## D-FINE-inspired Event seed
 
 The model is one file, [`../seeds/seed_dfine.py`](../seeds/seed_dfine.py). The

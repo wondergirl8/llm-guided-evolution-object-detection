@@ -21,6 +21,7 @@ whose selection is already frozen: test results must not feed back into search.
 """
 
 import argparse
+import csv
 import hashlib
 import json
 import shutil
@@ -102,6 +103,44 @@ def predict_test_split(adapter, model, test, settings, device, report_dir):
     return frames, expected
 
 
+def yolo26_recovery_source(out, data_yaml, seed, epochs, final, training_overrides):
+    """Select a saved final model or a resumable checkpoint without changing the run."""
+    model_path = out / "model.pt"
+    last_path = out / "train" / "weights" / "last.pt"
+    source = model_path if model_path.is_file() else last_path
+    if not source.is_file():
+        raise FileNotFoundError(f"no model.pt or train/weights/last.pt in {out}")
+    saved = torch.load(source, map_location="cpu", weights_only=False)
+    training = saved.get("train_args") or {}
+    expected = {"seed": seed, "epochs": epochs, "imgsz": final["img_width"],
+                "batch": final["batch_size"], **training_overrides}
+    for key, value in expected.items():
+        if training.get(key) != value:
+            raise ValueError(f"{source}: training {key}={training.get(key)!r}, expected {value!r}")
+    if Path(training.get("data", "")).resolve() != data_yaml.resolve():
+        raise ValueError(f"{source}: training dataset does not match {data_yaml}")
+    history = out / "train" / "results.csv"
+    if not history.is_file():
+        raise FileNotFoundError(f"{source}: training history missing: {history}")
+    with history.open(newline="") as handle:
+        completed_epochs = [int(row["epoch"]) for row in csv.DictReader(handle)]
+    if completed_epochs != list(range(1, len(completed_epochs) + 1)) or len(completed_epochs) > epochs:
+        raise ValueError(f"{source}: invalid training history in {history}")
+    saved_epoch = saved.get("epoch")
+    if type(saved_epoch) is not int or not -1 <= saved_epoch < epochs:
+        raise ValueError(f"{source}: invalid saved epoch {saved_epoch!r} for {epochs} epochs")
+    # Ultralytics strips completed checkpoints, setting epoch=-1 and removing
+    # optimizer state. The 50-row training history establishes completion.
+    completed = len(completed_epochs) if saved_epoch == -1 else saved_epoch + 1
+    if saved_epoch == -1 and completed != epochs:
+        raise ValueError(f"{source}: stripped checkpoint without {epochs} completed epochs")
+    if source == model_path and completed != epochs:
+        raise ValueError(f"{source}: final model has only {completed}/{epochs} epochs")
+    if completed < epochs and saved.get("optimizer") is None:
+        raise ValueError(f"{source}: optimizer state missing; cannot resume training")
+    return source, completed, sha256_file(source)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Final train + held-out test on FRED challenging")
     parser.add_argument("--family", choices=FINAL_ADAPTERS, default="yolo11")
@@ -121,9 +160,14 @@ def main():
     parser.add_argument("--epochs", type=int, default=None, help="Override protocol final.epochs")
     parser.add_argument("--seed", type=int, default=None,
                         help="Training seed (default protocol proxy.seed); repeat with others to confirm")
+    parser.add_argument("--recover", action="store_true",
+                        help="YOLO26 only: resume an incomplete final run or test its saved 50-epoch model")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
     validate_gene_id(args.name)
+    if args.recover and (args.family != "yolo26_p2" or args.weights is not None
+                         or args.epochs is not None):
+        parser.error("--recover requires YOLO26 final defaults and no --weights or --epochs")
     if args.family == "dfine":
         if args.weights is not None:
             parser.error("D-FINE final training starts from scratch; --weights is unsupported")
@@ -151,6 +195,9 @@ def main():
     train, test = challenging_split(data_root)
     artifact_root = data_root if args.family == "yolo11" else data_root / args.family
     out = artifact_root / "final_runs" / args.name
+    report = artifact_root / "held_out_reports" / f"{args.name}_evaluation.json"
+    if args.recover and (not out.is_dir() or report.exists()):
+        parser.error(f"recovery requires an existing unfinished run: {out}")
     if args.family == "dfine" and (
         (out / "model.pt").exists() or
         (artifact_root / "held_out_reports" / f"{args.name}_evaluation.json").exists()
@@ -167,7 +214,19 @@ def main():
     variant_path = adapter.variant_path(args.model, args.variant_dir)
     model = adapter.build(variant_path, num_classes=1, device=args.device)
     params = adapter.param_count(model)
-    print(f"{args.name}: {variant_path.name}, {params} params, weights={args.weights or 'scratch'}, "
+    recovery = None
+    if args.recover:
+        source, completed, source_identity = yolo26_recovery_source(
+            out, data_yaml, seed, epochs, final, training_overrides)
+        from ultralytics import YOLO
+        model = YOLO(str(source), task="detect")
+        if adapter.param_count(model) != params:
+            raise ValueError(f"{source}: parameter count differs from {variant_path}")
+        recovery = {"source_checkpoint_identity": source_identity,
+                    "completed_epochs_before_recovery": completed,
+                    "mode": "evaluate_only" if completed == epochs else "resume_training"}
+    weights_description = str(source) if args.recover else args.weights or "scratch"
+    print(f"{args.name}: {variant_path.name}, {params} params, weights={weights_description}, "
           f"{epochs} epochs, seed {seed}", flush=True)
 
     checkpoint = out / "model.pt"
@@ -177,12 +236,13 @@ def main():
                                             batch_size=final["batch_size"], seed=seed),
                       args.device)
         adapter.save(model, checkpoint)
-    else:
+    elif not args.recover or recovery["mode"] == "resume_training":
         model.train(
             data=str(data_yaml), epochs=epochs, imgsz=final["img_width"], batch=final["batch_size"],
             seed=seed, deterministic=True, pretrained=args.weights or False,
             device=_ultralytics_device(args.device), workers=adapter.settings.get("workers", 8),
             project=str(out), name="train", exist_ok=True, val=False, plots=False, verbose=False,
+            **({"resume": True} if args.recover else {}),
             **training_overrides,
         )
         if args.family == "yolo26_p2":
@@ -191,6 +251,8 @@ def main():
                 raise RuntimeError(
                     f"YOLO26 final training used {actual_optimizer}, expected "
                     f"{training_overrides['optimizer']}")
+        model.save(checkpoint)
+    elif not checkpoint.is_file():
         model.save(checkpoint)
 
     settings = {"events": events, "img_width": final["img_width"], "eval_conf": proxy["eval_conf"],
@@ -228,8 +290,11 @@ def main():
     if args.family == "dfine":
         metadata["refinement_bins"] = adapter.settings["model"]["reg_max"]
     elif args.family == "yolo26_p2":
-        metadata["optimizer"] = actual_optimizer
+        metadata["optimizer"] = (training_overrides["optimizer"] if args.recover and
+                                 recovery["mode"] == "evaluate_only" else actual_optimizer)
         metadata["training_overrides"] = training_overrides
+        if recovery is not None:
+            metadata["recovery"] = recovery
     payload = {"metadata": metadata, "frames": frames, "params": params,
                "expected_sample_ids": expected}
     result, report_path = map_reporter.report(payload, sota_root=artifact_root, gene_id=args.name,
