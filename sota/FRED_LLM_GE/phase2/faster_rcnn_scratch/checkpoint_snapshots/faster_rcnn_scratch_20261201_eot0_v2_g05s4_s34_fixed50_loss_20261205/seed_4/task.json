@@ -1,0 +1,21 @@
+{
+  "genes": {
+    "anchor_ratios": [
+      0.5,
+      1.0,
+      2.0
+    ],
+    "anchor_scales": [
+      8
+    ],
+    "box_fc_channels": 512,
+    "fpn_channels": 128,
+    "img_width": 1280,
+    "roi_sampling_ratio": 2,
+    "roi_size": 7,
+    "rpn_channels": 256,
+    "rpn_convs": 2
+  },
+  "kind": "final",
+  "seed": 4
+}

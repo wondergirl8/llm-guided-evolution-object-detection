@@ -1,0 +1,21 @@
+{
+  "original_directory": "/storage/ice1/3/8/mgrushina3/llm-guided-evolution-object-detection/fred_runs/faster_rcnn_scratch_20261201_eot0_v2_g05s4_s34_fixed50_loss/tasks/final_000_s03",
+  "checkpoint": "training.pt",
+  "parts": [
+    "training.pt.part01",
+    "training.pt.part02",
+    "training.pt.part03",
+    "training.pt.part04",
+    "training.pt.part05"
+  ],
+  "sha256": {
+    "training.pt": "1f5cab96840e5cb6fc50e5c468537e8bf23db44950de76deb393869528e55670"
+  },
+  "bytes": 232061172,
+  "source_mtime_ns": 1796491999000000000,
+  "identity": "27981c4a44303135972a3e4f7d55e7e46a835a9e676c89efa416a98306f1a287",
+  "epoch": 19,
+  "next_position": 0,
+  "steps": 948898,
+  "kind": "Resumable SGD snapshot with optimizer/order/RNG; not final epoch-50 weights"
+}

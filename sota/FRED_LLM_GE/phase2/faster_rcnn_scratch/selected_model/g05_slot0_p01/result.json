@@ -1,0 +1,18 @@
+{
+  "architecture_hash": "2c635f329498841ee54cd5fc6a9332eec110d7cdcf689748b515e33b32b1dbfb",
+  "candidate_hash": "52e80fb4b37936306fb8c73a0ae204d0785d2a81d31b0c056a67e8a8a5017cf7",
+  "checkpoint_sha256": "857e06ccc5b2cf61f828dcaced21c2da6a0b3a80c9f27102474a4b755ac8d9ef",
+  "elapsed_gpu_seconds": 9446.997955322266,
+  "fitness": [
+    0.8549200735716749,
+    0.4203863446278942,
+    38000725
+  ],
+  "identity": "13b20e8ba864feda9ed5b162ddc53284c0b0bc2483aa49ebd54a4e8040336934",
+  "images_per_second": 22.471672205965767,
+  "img_width": 1280,
+  "peak_memory": 4393709568,
+  "report": "/storage/ice1/3/8/mgrushina3/llm-guided-evolution-object-detection/fred_runs/faster_rcnn_scratch_20261115_eot0_v2_1280procedure/tasks/g05_slot0_p01/results/g05_slot0_p01_evaluation.json",
+  "status": "complete",
+  "training_seconds": 8947.264723211061
+}
