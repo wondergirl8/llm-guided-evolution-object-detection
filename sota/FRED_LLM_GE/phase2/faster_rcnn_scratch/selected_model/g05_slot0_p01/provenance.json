@@ -1,0 +1,20 @@
+{
+  "original_directory": "/storage/ice1/3/8/mgrushina3/llm-guided-evolution-object-detection/fred_runs/faster_rcnn_scratch_20261115_eot0_v2_1280procedure/tasks/g05_slot0_p01",
+  "checkpoint": "model.pt",
+  "parts": [
+    "model.pt.part01",
+    "model.pt.part02",
+    "model.pt.part03",
+    "model.pt.part04"
+  ],
+  "sha256": {
+    "model.pt": "857e06ccc5b2cf61f828dcaced21c2da6a0b3a80c9f27102474a4b755ac8d9ef"
+  },
+  "bytes": 152335930,
+  "source_mtime_ns": 1795163026000000000,
+  "identity": "13b20e8ba864feda9ed5b162ddc53284c0b0bc2483aa49ebd54a4e8040336934",
+  "epoch": null,
+  "next_position": null,
+  "steps": null,
+  "kind": "Completed evolution search checkpoint; see result.json for validation fitness"
+}

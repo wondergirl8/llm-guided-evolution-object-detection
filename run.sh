@@ -1,21 +1,29 @@
 #!/bin/bash
 #SBATCH --job-name=llm_opt
-#SBATCH -t 8:00:00              		# Runtime in D-HH:MM
-#SBATCH --mem-per-gpu 16G
-#SBATCH -n 1                          # number of CPU cores
+#SBATCH -t 7:45:00
+#SBATCH --mem 16G
+#SBATCH -c 4
 #SBATCH -N 1
-#SBATCH --gres=gpu:1
-#SBATCH -C "A100-40GB|A100-80GB|H100|V100-16GB|V100-32GB|RTX6000|A40|L40S"
-
+#SBATCH --output=run_job_outputs/islands/slurm-%j.out
 echo "launching LLM Guided Evolution"
 hostname
-# module load anaconda3/2020.07 2021.11
-module load cuda
-module load anaconda3
-export CUDA_VISIBLE_DEVICES=0
+module load uv
 
-conda activate llm_guided_env
-export LD_LIBRARY_PATH=~/.conda/envs/llm_guided_env/lib/python3.12/site-packages/nvidia/nvjitlink/lib:$LD_LIBRARY_PATH
-conda info
+export UV_CACHE_DIR="${TMPDIR:-${SLURM_TMPDIR:-/tmp}}/uv-cache-${SLURM_JOB_ID:-$$}"
+mkdir -p "$UV_CACHE_DIR"
+echo "Using UV cache: $UV_CACHE_DIR"
 
-python run_improved.py first_test
+export SERVER_HOSTNAME=$(hostname)
+# Slurm does not create --output directories for the jobs this run submits.
+mkdir -p run_job_outputs/{islands,evolution,evaluation,server}
+# Keep D-FINE's and RT-DETR's state separate while preserving existing YOLO run paths.
+run_tag="fred_yolo11"
+if [[ "${FRED_SEED_FAMILY:-yolo11}" == "dfine" || "${FRED_SEED_FAMILY:-yolo11}" == "rtdetr" ]]; then
+  run_tag="fred_${FRED_SEED_FAMILY}"
+fi
+# FRED_EVENTS (e.g. raw_w10000_polarity) trains on other event frames; keep
+# that run's checkpoints apart too (src/cfg/constants_fred_yolo11.py).
+if [[ -n "${FRED_EVENTS:-}" ]]; then
+  run_tag="${run_tag}_${FRED_EVENTS}"
+fi
+uv run python run_improved.py --checkpoints "${run_tag}_checkpoints" --global_path "${run_tag}_checkpoints"

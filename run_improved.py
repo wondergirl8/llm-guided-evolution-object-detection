@@ -2,24 +2,115 @@ import os
 import copy
 import glob
 import time
+import json
+import csv
 import string
 import random
 import pickle
 import argparse
 import subprocess
+import shutil
+import yaml
 import numpy as np
+import re
+import urllib.request
+import urllib.error
 from deap import base, creator, tools
-from deap.tools import HallOfFame
+from deap.tools import HallOfFame, ParetoFront
+from functools import partial
 from src.utils.print_utils import print_population, print_scores, box_print, print_job_info
-from src.llm_utils import split_file, retrieve_base_code, mutate_prompts
+from src.llm_utils import split_file, retrieve_base_code
+from src.candidate_policy import load_candidate_policy
+from sota.FRED_LLM_GE.phase1_detection.protocol_fingerprint import verify_fingerprint
 from src.cfg.constants import *
+from src.cfg import constants
+import glob
+
+# Runtime-configurable prompt glob and LLM defaults
+global PROMPT_GLOB
+PROMPT_GLOB = PROMPTS if "PROMPTS" in globals() else "templates/Testing/Normal/**/*.txt"
+DEFAULT_LLM_MODEL = globals().get("LLM_MIXTRAL", globals().get("LLM_MODEL", None))
+AVAILABLE_LLM_MODELS = globals().get("ISLAND_LLMS", [])
+if not AVAILABLE_LLM_MODELS and globals().get("LLM_MODEL"):
+    AVAILABLE_LLM_MODELS = [globals()["LLM_MODEL"]]
+
+LLM_SERVER_READY = False
+
+
+class ServerWindowClosed(RuntimeError):
+    """The paired LLM allocation has too little time left for another operator."""
+
+
+def check_server_window():
+    """Use SLURM's remaining time when the launch supplies its server job ID."""
+    job_id = os.getenv('LLMGE_SERVER_JOB_ID')
+    if not job_id:
+        return
+    if not job_id.isdecimal():
+        raise ValueError('LLMGE_SERVER_JOB_ID must be a numeric SLURM job ID')
+    result = subprocess.run(['squeue', '-h', '-j', job_id, '-o', '%L'],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f'Cannot check LLM server job {job_id}: {result.stderr.strip()}')
+    remaining = result.stdout.strip()
+    if not remaining:
+        write_run_status({'status': 'paused_for_server_refresh', 'server_job_id': job_id,
+                          'server_seconds_left': 0})
+        raise ServerWindowClosed(f'LLM server job {job_id} is no longer in squeue')
+    days = 0
+    if '-' in remaining:
+        day_text, remaining = remaining.split('-', 1)
+        days = int(day_text)
+    parts = remaining.split(':')
+    # squeue prints MM:SS once less than an hour is left.
+    if len(parts) == 2:
+        parts = ['0', *parts]
+    if len(parts) != 3 or not all(part.isdecimal() for part in parts):
+        raise RuntimeError(f'Unrecognized server time remaining from squeue: {remaining!r}')
+    hours, minutes, seconds = map(int, parts)
+    seconds_left = days * 86400 + hours * 3600 + minutes * 60 + seconds
+    margin = int(os.getenv('LLMGE_MIN_SERVER_REMAINING_SECONDS', '3600'))
+    if seconds_left < margin:
+        write_run_status({'status': 'paused_for_server_refresh', 'server_job_id': job_id,
+                          'server_seconds_left': seconds_left})
+        raise ServerWindowClosed(f'LLM server job {job_id} has {seconds_left}s left; '
+                                 f'require at least {margin}s before another operator')
 
 def print_ancestry(data):
     for gene in data.keys():
         print(f'gene: {gene}')
         print(f"\t{data[gene]['GENES']}")
         print(f"\t{data[gene]['MUTATE_TYPE']}")
-        
+
+def load_yaml(file_path=constants.SLURM_CONFIG_DIR):
+    with open(os.path.join(file_path, 'slurm_config.yaml'), 'r') as file:
+        config = yaml.safe_load(file)
+    return config
+
+
+def fill_template_slots(template, *values):
+    rendered = template
+    for value in values:
+        if "{}" not in rendered:
+            raise ValueError("Template does not contain enough '{}' placeholders")
+        rendered = rendered.replace("{}", str(value), 1)
+    return rendered
+
+
+def resolve_prompt_glob(prompt_group_arg):
+    """Resolve the prompt glob pattern from CLI input or defaults."""
+    base_glob = PROMPT_GLOB
+    if prompt_group_arg:
+        cleaned = prompt_group_arg.strip()
+        if cleaned.startswith('templates/') or cleaned.startswith('/'):
+            candidate = cleaned
+        else:
+            candidate = os.path.join('templates', cleaned)
+        if not candidate.endswith('.txt') and '*' not in candidate:
+            candidate = os.path.join(candidate, '**', '*.txt')
+        return candidate
+    return base_glob
+
 def update_ancestry(gene_id_child, gene_id_parent, ancestry, mutation_type=None, gene_id_parent2=None):
     """
     Updates the ancestry data for a given child gene based on its parent(s).
@@ -44,7 +135,6 @@ def update_ancestry(gene_id_child, gene_id_parent, ancestry, mutation_type=None,
     """
     # Common part for both functionalities
     ancestry[gene_id_child] = copy.deepcopy(ancestry[gene_id_parent])
-
     # Handle the specifics for either part 1 or part 2
     if gene_id_parent2 is None:
         # Part 1 functionality
@@ -55,11 +145,9 @@ def update_ancestry(gene_id_child, gene_id_parent, ancestry, mutation_type=None,
         cross_id = f'P:{gene_id_parent2}-C:{gene_id_child}'
         ancestry[gene_id_child]['GENES'] = copy.deepcopy(ancestry[gene_id_parent]['GENES']) + [cross_id]
         ancestry[gene_id_child]['MUTATE_TYPE'] = copy.deepcopy(ancestry[gene_id_parent]['MUTATE_TYPE']) + ["CrossOver"]
-
     return ancestry
 
-
-def generate_template(PROB_EOT, GEN_COUNT, TOP_N_GENES, SOTA_ROOT, SEED_NETWORK, ROOT_DIR):
+def generate_template(PROB_EOT, GEN_COUNT, TOP_N_GENES, SOTA_ROOT, SEED_NETWORK, ROOT_DIR, llm_model):
     """
     Generates a template based on given probabilities and gene information.
     
@@ -85,88 +173,93 @@ def generate_template(PROB_EOT, GEN_COUNT, TOP_N_GENES, SOTA_ROOT, SEED_NETWORK,
     mutation_type : str
         The type of mutation generated
     """
-
     if (PROB_EOT > np.random.uniform()) and (GEN_COUNT > 0):
         print("\t‣ EoT")
         top_gene = np.random.choice([x[0] for x in TOP_N_GENES])
-        parts_x = split_file(f"{SOTA_ROOT}/models/network_{top_gene}.py")
+        parts_x = split_file(f"{VARIANT_DIR}/{MODEL}_{top_gene}.py")
         parts_y = split_file(SEED_NETWORK)
         parts = [(x.strip(), y.strip(), idx) for idx, (x, y) in enumerate(zip(parts_x[1:], parts_y[1:]))]
         random.shuffle(parts)
         for x, y, augment_idx in parts:
             if x.strip() != y.strip():
                 break
-                
         eot_template_path = os.path.join(ROOT_DIR, 'templates/EoT/EoT.txt')
         with open(eot_template_path, 'r') as file:
             eot_template_txt = file.read()
-            
         template_txt = eot_template_txt.format(x, y, "{}")
         mute_type = "EoT"
     else:
-        print("\t‣ FixedPrompts")
-        prompt_templates = glob.glob(f'{ROOT_DIR}/templates/FixedPrompts/*/*.txt')
+        print("\t‣ Normal Prompts")
+        prompt_templates = glob.glob(os.path.join(ROOT_DIR, PROMPT_GLOB), recursive=True)
+        if not prompt_templates:
+            raise FileNotFoundError(f"No prompt templates found with glob: {PROMPT_GLOB}")
         template_path = np.random.choice(prompt_templates)
+        print(f"\t‣ Prompt template: {os.path.relpath(template_path, ROOT_DIR)}")
         mute_type = os.path.basename(template_path).split('.')[0]  # Assuming the file extension needs to be removed
         with open(template_path, 'r') as file:
             template_txt = file.read()
-        with open(f'{ROOT_DIR}/templates/ConstantRules.txt', 'r') as file:
+        rules_path = globals().get("CONSTANT_RULES_PATH", "templates/ConstantRules.txt")
+        if not os.path.isabs(rules_path):
+            rules_path = os.path.join(ROOT_DIR, rules_path)
+        with open(rules_path, 'r') as file:
             rules_txt = file.read()
         template_txt = f'{template_txt}\n{rules_txt}'
-
     return template_txt, mute_type
 
-
-def write_bash_script(input_filename_x=f'{SOTA_ROOT}/network.py',
+def write_bash_script(llm_model,
+                      job_name,
+                      input_filename_x=f'{SOTA_ROOT}/{SEED_NETWORK}',
                       input_filename_y=None,
-                      output_filename=f'{SOTA_ROOT}/models/network_x.py',
-                      gpu='TeslaV100-PCIE-32GB',
+                      output_filename=f'{VARIANT_DIR}/{MODEL}_x.py',
                       python_file='src/llm_mutation.py', 
                       top_p=0.1, temperature=0.2,
-                     
+                      gpu=None,
                      ):
     
+    print("WRITING write_bash_script, llm_model: ", llm_model)
+
     def fetch_gene(filepath):
-        return os.path.basename(filepath).replace('network_','').replace('.py','')
-    
+        return os.path.basename(filepath).replace(f'{MODEL}_','').replace('.py','')
     global GLOBAL_DATA_ANCESTRY
-    
     QC_CHECK_BOOL = PROB_QC > np.random.uniform()
-    
     # Extract the directory path from the file path
     dir_path = os.path.dirname(output_filename)
     # Create the directory, ignore error if it already exists
     os.makedirs(dir_path, exist_ok=True)
-    
     gene_id_parent = fetch_gene(input_filename_x)
     gene_id_child = fetch_gene(output_filename)
     if python_file=='src/llm_mutation.py':
         template_txt, mute_type = generate_template(PROB_EOT, GEN_COUNT, TOP_N_GENES, 
-                                                    SOTA_ROOT, SEED_NETWORK, ROOT_DIR)
+                                                    SOTA_ROOT, SEED_NETWORK, ROOT_DIR, llm_model)
         if GEN_COUNT >= 0: # this does not need to happen at creation of population
             GLOBAL_DATA_ANCESTRY = update_ancestry(gene_id_child, gene_id_parent, GLOBAL_DATA_ANCESTRY, 
                                                     mutation_type=mute_type, gene_id_parent2=None)
-            # print(gene_id_child); print(GLOBAL_DATA_ANCESTRY[gene_id_parent])
-        out_dir = str(GENERATION)
+        out_dir = os.path.join(OUTPUT_DIR, str(GENERATION))
         file_path = os.path.join(out_dir, f'{gene_id_child}_model.txt')
         os.makedirs(out_dir, exist_ok=True)
         with open(file_path, 'w') as file:
             file.write(template_txt)
-            
         temp_text = f'{python_file} {input_filename_x} {output_filename} {file_path} --top_p {top_p} --temperature {temperature}'
-        python_runline = f"python {temp_text} --apply_quality_control '{QC_CHECK_BOOL}' --inference_submission {INFERENCE_SUBMISSION}"
-        
+        python_runline = f"uv run python {temp_text} --apply_quality_control '{QC_CHECK_BOOL}' --llm_model {llm_model}"
     elif python_file=='src/llm_crossover.py':
         gene_id_parent2 = fetch_gene(input_filename_y)
         GLOBAL_DATA_ANCESTRY = update_ancestry(gene_id_child, gene_id_parent, GLOBAL_DATA_ANCESTRY, 
                                                 mutation_type=None, gene_id_parent2=gene_id_parent2)
         
         temp_text = f"{python_file} {input_filename_x} {input_filename_y} {output_filename} --top_p {top_p} --temperature {temperature}"
-        python_runline = f"python {temp_text} --apply_quality_control '{QC_CHECK_BOOL}' --inference_submission {INFERENCE_SUBMISSION}"
+        python_runline = f"uv run python {temp_text} --apply_quality_control '{QC_CHECK_BOOL}' --llm_model {llm_model}"
     else:
         raise ValueError("Invalid python_file argument")
+    config = load_yaml()
+    llm_tpl = config['llm_bash_script']
+    placeholder_count = llm_tpl.count("{}")
 
-    bash_script_content = LLM_BASH_SCRIPT_TEMPLATE.format(gpu, python_runline)
+    # If the template provides a slot for GPU selection (>=2 placeholders), fill both;
+    # otherwise, only fill the runline to avoid emitting the gpu_selection as a bare command.
+    if len(config['gpu_selection']) > 0 and placeholder_count >= 2:
+        bash_script_content = fill_template_slots(llm_tpl, config['gpu_selection'], python_runline)
+    else:
+        bash_script_content = fill_template_slots(llm_tpl, python_runline)
     return bash_script_content
 
 def create_bash_file(file_path, **kwargs):
@@ -181,11 +274,73 @@ def create_bash_file(file_path, **kwargs):
         file.write(bash_script_content)
     print(f"\t‣ Bash script saved to {file_path}", flush=True)
 
+
+def wait_for_llm_server(timeout=3600, check_interval=10):
+    """Wait for local LLM server hostname file and HTTP endpoint to become ready."""
+    global LLM_SERVER_READY
+
+    if not LOCAL_LLM:
+        return True
+    if LLM_SERVER_READY:
+        timeout = 15  # A previously healthy server may have reached its wall time.
+        check_interval = 5
+
+    env_timeout = os.getenv("LLM_SERVER_READY_TIMEOUT")
+    env_interval = os.getenv("LLM_SERVER_READY_CHECK_INTERVAL")
+    if env_timeout and not LLM_SERVER_READY:
+        timeout = int(env_timeout)
+    if env_interval and not LLM_SERVER_READY:
+        check_interval = int(env_interval)
+
+    start_time = time.time()
+    hostname = None
+    last_error = None
+
+    while time.time() - start_time <= timeout:
+        if os.path.exists(HOSTNAME_DIR):
+            try:
+                with open(HOSTNAME_DIR, 'r') as file:
+                    hostname = file.readline().strip()
+            except OSError as err:
+                last_error = err
+
+        if hostname:
+            server_url = f"http://{hostname}:{PORT}/"
+            try:
+                with urllib.request.urlopen(server_url, timeout=5) as response:
+                    if 200 <= response.status < 300:
+                        LLM_SERVER_READY = True
+                        print(f"\t☑ LLM server is ready at {server_url}", flush=True)
+                        return True
+            except urllib.error.URLError as err:
+                last_error = err
+            except TimeoutError as err:
+                last_error = err
+
+        elapsed = round(time.time() - start_time)
+        print(
+            f"\t‣ Waiting for LLM server readiness ({elapsed}s/{timeout}s). "
+            f"Host file: {HOSTNAME_DIR}",
+            flush=True,
+        )
+        time.sleep(check_interval)
+
+    print(f"\t☠ Timed out waiting for LLM server readiness after {timeout}s", flush=True)
+    LLM_SERVER_READY = False
+    if last_error is not None:
+        print(f"\t‣ Last readiness error: {last_error}", flush=True)
+    return False
+
 def submit_bash(file_path, **kwargs):
     """ This should be general for subbing anything and returning:
         successful_sub_flag 
         job_id
     """
+    if load_candidate_policy(globals()) is not None:
+        check_server_window()
+    if not wait_for_llm_server():
+        return False, None, 'llm_unavailable: server not ready'
+
     create_bash_file(file_path, **kwargs)
     result = subprocess.run([RUN_COMMAND, file_path], capture_output=True, text=True)
     local_output = None
@@ -203,7 +358,7 @@ def submit_bash(file_path, **kwargs):
         print("\t‣ Failed to Submit Script.\n\t‣ Error:", result.stderr.strip(), flush=True)
         successful_sub_flag = False
         job_id = None
-
+        local_output = f'operator_submission_failed: {result.stderr.strip()}'
     return successful_sub_flag, job_id, local_output
 
 def check_contents_for_error(contents):
@@ -216,21 +371,29 @@ def check_contents_for_error(contents):
     Returns:
     bool: True if job completed successfully, False if error, None if neither.  
     """
-
-    # Check for error indicators in the file
-    if "traceback" in contents.lower() or "slurmstepd: error" in contents.lower():
+    contents_lower = contents.lower()
+    # Check for explicit error indicators
+    if "traceback" in contents_lower or "slurmstepd: error" in contents_lower:
         print("\t☠ Error Found in LLM Job Output.", flush=True)
         return False
-    elif "job done" in contents.lower():
+    # Check for Slurm time-limit or cancellation
+    if "cancelled at" in contents_lower or "due to time limit" in contents_lower:
+        print("\t☠ Job was cancelled (time limit or manual cancellation).", flush=True)
+        return False
+    # Success check
+    if "job done" in contents_lower:
         print("\t☑ LLM Job Completed Successfully.", flush=True)
         return True
-    else:
-        return None
+    # If Slurm Epilog has been written but the job never printed "job done",
+    # the job ended abnormally (OOM, node failure, etc.)
+    if "begin slurm epilog" in contents_lower:
+        print("\t☠ Job ended without completion (Slurm Epilog present, no 'job done').", flush=True)
+        return False
+    return None
         
-def check4job_completion(job_id, local_output=None, check_interval=60, timeout=120): # 3600 * 3
+def check4job_completion(job_id, local_output=None, check_interval=60, timeout=3600*30, extension=""):
     """
     Check for the completion of a job by searching for its output file and scanning for errors.
-
     Parameters
     ----------
     job_id : str 
@@ -239,13 +402,11 @@ def check4job_completion(job_id, local_output=None, check_interval=60, timeout=1
         Time in seconds between checks.
     timeout: int
         Maximum time in seconds to wait for job completion.
-
     Returns
     -------
     state: bool
-        True if job completed successfully, False otherwise.
+        True if job completed successfully, False otherwise
     """
-
     if local_output is not None:
         state = check_contents_for_error(local_output)
         if state is None:
@@ -254,7 +415,7 @@ def check4job_completion(job_id, local_output=None, check_interval=60, timeout=1
             return state
 
     start_time = time.time()
-    output_file = f'slurm-{job_id}.out'
+    output_file = f'{SLURM_OUTPUT_PATH}{extension}slurm-{job_id}.out'
 
     while True:
         # Check if the timeout is reached
@@ -274,33 +435,43 @@ def check4job_completion(job_id, local_output=None, check_interval=60, timeout=1
 
         # Wait for some time before checking again
         time.sleep(check_interval)
-        print(f'\t‣ Waiting on check4job_completion LLM job: {job_id} Time: {round(time.time() - start_time)}s', flush=True)
+        print(f'\t‣ Waiting on check4job_completion LLM job: {job_id} Time: {round(time.time() - start_time)}s Path: {output_file}', flush=True)
         
 def generate_random_string(length=20):
     # Define the characters that can be used in the string
     characters = string.ascii_letters + string.digits
-    # Generate a random string of specified length
+    # Generate a random strconing of specified length
     random_string = ''.join(random.choice(characters) for i in range(length))
     random_string = 'xXx'+random_string
     return random_string
     
-def create_individual(container, temp_min=0.05, temp_max=0.4):
+# A constants file may set MUTATION_TEMPERATURE (min, max) and MUTATION_TOP_P for
+# created and mutated genes; otherwise the defaults below apply.
+_MUTATION_TEMPERATURE = globals().get("MUTATION_TEMPERATURE")
+_MUTATION_TOP_P = globals().get("MUTATION_TOP_P") or 0.1
+
+def create_individual(container, llm_model,
+                      temp_min=_MUTATION_TEMPERATURE[0] if _MUTATION_TEMPERATURE else 0.05,
+                      temp_max=_MUTATION_TEMPERATURE[1] if _MUTATION_TEMPERATURE else 0.4):
     box_print("Create Individual", print_bbox_len=60, new_line_end=False)
-    out_dir = str(GENERATION)
+    out_dir = os.path.join(OUTPUT_DIR, str(GENERATION))
+    config = load_yaml()
     gene_id = generate_random_string(length=24)
     # Select prompte and temp
     temperature = round(random.uniform(temp_min, temp_max), 2)
     # Assign a file path and name for the model creation bash
     file_path = os.path.join(out_dir, f'{gene_id}.sh')
     successful_sub_flag, job_id, local_output = submit_bash(file_path, 
-                                              input_filename_x=f'{SOTA_ROOT}/network.py',
-                                              output_filename =f'{SOTA_ROOT}/models/network_{gene_id}.py',
-                                              gpu=LLM_GPU,
-                                              python_file='src/llm_mutation.py', 
-                                              top_p=0.1, temperature=temperature)
-    # Log data
-    GLOBAL_DATA[gene_id] = {'sub_flag':successful_sub_flag, 'job_id':job_id, 
-                            'status':'subbed file', 'fitness':None, 'start_time':time.time()}
+                                            input_filename_x=f'{SEED_NETWORK}',
+                                            output_filename =f'{VARIANT_DIR}/{MODEL}_{gene_id}.py',
+                                            gpu=config.get("LLM_GPU"),
+                                            python_file='src/llm_mutation.py',
+                                            llm_model=llm_model,
+                                            job_name="create_individual",
+                                            top_p=_MUTATION_TOP_P, temperature=temperature)
+    GLOBAL_DATA[gene_id] = {'sub_flag':successful_sub_flag, 'job_id':job_id,
+                            'status':'subbed file', 'fitness':None, 'start_time':time.time(),
+                            'operator_type': 'creation', 'local_output': local_output}
     GLOBAL_DATA_ANCESTRY[gene_id] = {'GENES':[gene_id], 'MUTATE_TYPE':["CREATED"]}
     
     individual = container([gene_id])  # Assign a file ID
@@ -315,21 +486,28 @@ def create_individual(container, temp_min=0.05, temp_max=0.4):
             print(f'Checking for Job Completion: {job_id} for {gene_id}', flush=True)
         else:
             print(f'Checking completion for {gene_id}', flush=True)
-        job_done = check4job_completion(job_id=job_id, local_output=local_output)
-        # print(f'Model Files for {gene_id} are Loaded') if job_done else print(f'Error Loading Model Files for {gene_id}', flush=True)
-        
+        job_done = check4job_completion(job_id=job_id, local_output=local_output, extension="evolution/")
+        print(f'Model Files for {gene_id} are Loaded') if job_done else print(f'Error Loading Model Files for {gene_id}', flush=True)
     return individual
-    
-def submit_run(gene_id):
-    def write_bash_script_py(gene_id, train_file='./sota/ExquisiteNetV2/train.py'):
-        if not MACOS:
-            tmp = f"-data {DATA_PATH} -end_lr 0.001 -seed 21 -val_r 0.2 -amp"
-        else:
-            tmp = f"-data {DATA_PATH} -end_lr 0.001 -seed 21 -val_r 0.2 -epoch 2"
 
-        # python_runline = f'python {train_file} -bs 216 -epoch 2 -network "models.network_{gene_id}" {tmp}'
-        python_runline = f'python {train_file} -bs 216 -network "models.network_{gene_id}" {tmp}'
-        bash_script_content = PYTHON_BASH_SCRIPT_TEMPLATE.format(python_runline)
+def submit_run(gene_id, exclude_nodes=()):
+    def write_bash_script_py(gene_id, train_file=f'{TRAIN_FILE}'):
+        model_file_override = RUNLINE_TMP.format(MODEL, gene_id) 
+        python_runline = EVAL_RUNLINE.format(train_file, model_file_override, VARIANT_DIR=VARIANT_DIR)
+        config = load_yaml()
+        template = config['python_bash_script']
+        if not LOCAL and globals().get('PRESERVE_SLURM_CUDA_VISIBLE_DEVICES', False):
+            # The FRED GPU job must use SLURM's per-job device assignment.
+            template = ''.join(
+                line for line in template.splitlines(keepends=True)
+                if not re.match(r'^[ \t]*(?:export[ \t]+)?CUDA_VISIBLE_DEVICES[ \t]*=', line)
+            )
+            python_runline = (
+                'echo "Evaluation GPU binding: SLURM_JOB_GPUS=${SLURM_JOB_GPUS:-unset} '
+                'CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}"\n'
+                + python_runline
+            )
+        bash_script_content = fill_template_slots(template, python_runline)
         return bash_script_content
 
     # This is for subbing the python code
@@ -344,12 +522,18 @@ def submit_run(gene_id):
         job_id = None
         successful_sub_flag = False
         local_output = None
-        result = subprocess.run([RUN_COMMAND, file_path], capture_output=True, text=True)
+        command = [RUN_COMMAND]
+        if not LOCAL and globals().get('EVAL_GPU_CONSTRAINT'):
+            command.extend(['-C', EVAL_GPU_CONSTRAINT])
+        if not LOCAL and exclude_nodes:
+            command.extend(['--exclude', ','.join(exclude_nodes)])
+        command.append(file_path)
+        result = subprocess.run(command, capture_output=True, text=True)
         if LOCAL:
             local_output = result.stdout.strip() + '\n' + result.stderr.strip()
             print("\t‣ Output:", local_output, flush=True)
             job_id = None
-            successful_sub_flag = True
+            successful_sub_flag = result.returncode == 0
         elif result.returncode == 0:
             print("\t‣ Script Submitted Successfully.\n\t‣ Output:", result.stdout.strip())
             successful_sub_flag = True
@@ -360,29 +544,186 @@ def submit_run(gene_id):
             job_id = None
         return successful_sub_flag, job_id, local_output
     
-    out_dir = str(GENERATION)
+    out_dir = os.path.join(OUTPUT_DIR, str(GENERATION))
     file_path = os.path.join(out_dir, f'{gene_id}_model.sh')
     successful_sub_flag, job_id, local_output = submit_bash_py(file_path, gene_id)
+    if not successful_sub_flag:
+        reason = ('evaluation_process_failed: local command returned an error' if LOCAL else
+                  'evaluation_submission_failed: sbatch rejected the job')
+        record_failure(gene_id, reason)
+        return
     GLOBAL_DATA[gene_id]['status'] = 'running eval'
     GLOBAL_DATA[gene_id]['results_job'] = job_id
+    GLOBAL_DATA[gene_id]['eval_start_time'] = time.time()
     GLOBAL_DATA[gene_id]['local_output'] = local_output
     print(f'\t‣ Running py File for {gene_id}, {job_id}')
-
 
 def evalModel(individual):
     gene_id = individual[0]
     # Initially, we don't have a fitness value
     return None
 
+def record_failure(gene_id, reason):
+    """Give an unsuccessful candidate the same invalid fitness in every path."""
+    entry = GLOBAL_DATA[gene_id]
+    if (load_candidate_policy(globals()) is not None and
+            entry.get('status') == 'completed' and
+            entry.get('failure_reason') is None and
+            entry.get('fitness') not in (None, INVALID_FITNESS_MAX)):
+        raise RuntimeError(f"Refusing to replace successful result for {gene_id}: {reason}")
+    entry.update(status='completed', fitness=INVALID_FITNESS_MAX,
+                 failure_reason=str(reason), failure_category=str(reason).split(':', 1)[0])
+    key = entry.get('evaluation_cache_key')
+    if key and EVAL_PENDING.get(key) == gene_id:
+        del EVAL_PENDING[key]
+    if "RUN_CHECKPOINT_DIR" in globals():
+        from sota.FRED_LLM_GE.phase1_detection.result_contract import DetectionResult, write_results
+        write_results(SOTA_ROOT, gene_id, DetectionResult(*INVALID_FITNESS_MAX), reason=str(reason))
+
+
+def operator_failure_reason(gene_id, operation):
+    """Report the last concrete operator error and its source operation."""
+    entry = GLOBAL_DATA[gene_id]
+    output_file = f'{SLURM_OUTPUT_PATH}evolution/slurm-{entry.get("job_id")}.out'
+    try:
+        with open(output_file, encoding='utf-8', errors='replace') as stream:
+            contents = stream.read()
+    except OSError:
+        contents = entry.get('local_output') or ''
+    last_errors = re.findall(r'last=(invalid_architecture|unchanged_parent|llm_unavailable)', contents)
+    if last_errors:
+        category = last_errors[-1]
+        entry['retry_exhausted'] = True
+    elif 'Connection refused' in contents or 'ReadTimeout' in contents or 'llm_unavailable' in contents:
+        category = 'llm_unavailable'
+    elif not entry.get('sub_flag') and not entry.get('job_id'):
+        category = 'operator_submission_failed'
+    elif 'gpu_unsupported' in contents or 'not compatible with the current PyTorch installation' in contents:
+        category = 'gpu_unsupported'
+    elif 'unchanged_parent' in contents:
+        category = 'unchanged_parent'
+    elif 'invalid_architecture' in contents:
+        category = 'invalid_architecture'
+    else:
+        category = 'retry_exhausted'
+    return f'{category}: {operation}: operator job {entry.get("job_id")}'
+
+
+def is_unsupported_gpu_error(message):
+    """Recognize the CUDA/PyTorch mismatch seen on Blackwell allocations."""
+    message = message.lower()
+    return ('not compatible with the current pytorch installation' in message or
+            'no kernel image is available for execution on the device' in message or
+            'sm_120 is not compatible' in message)
+
+def log_failure_counts(generation, individuals):
+    """Print failures among this generation's evaluated individuals, by cause."""
+    counts = {}
+    for gene_id in {ind[0] for ind in individuals}:
+        reason = GLOBAL_DATA.get(gene_id, {}).get('failure_reason')
+        if reason:
+            category = reason.split(':', 1)[0]
+            counts[category] = counts.get(category, 0) + 1
+    print(f"Generation {generation} failures: {sum(counts.values())} "
+          f"of {len({ind[0] for ind in individuals})}; by reason: {counts}", flush=True)
+
+def candidate_preflight(gene_id, policy):
+    """Check the generated architecture before asking SLURM to train it."""
+    path = f'{VARIANT_DIR}/{MODEL}_{gene_id}.py'
+    try:
+        architecture_hash, params = policy.built_architecture(path)
+    except ImportError:
+        raise  # A missing Ultralytics installation is an environment failure.
+    except Exception as exc:
+        record_failure(gene_id, f'invalid_architecture: {type(exc).__name__}: {exc}')
+        return False
+    key = policy.evaluation_cache_key(architecture_hash, run_fingerprint())
+    GLOBAL_DATA[gene_id].update(architecture_hash=architecture_hash,
+                                architecture_params=params, evaluation_cache_key=key)
+    if gene_id == 'seed' and hasattr(policy, 'seed_baseline') and key not in EVAL_CACHE:
+        fitness = policy.seed_baseline(SOTA_ROOT, run_fingerprint())
+        EVAL_CACHE[key] = {'fitness': fitness, 'gene_id': 'baseline_seed_0'}
+    hit = EVAL_CACHE.get(key)
+    if hit:
+        fitness = tuple(hit['fitness'])
+        policy.write_cached_fitness(SOTA_ROOT, gene_id, fitness)
+        GLOBAL_DATA[gene_id].update(status='completed', fitness=fitness,
+                                    cache_source=hit['gene_id'], failure_reason=None)
+        print(f'Cached fitness for {gene_id} from {hit["gene_id"]}', flush=True)
+        return False
+    if key in EVAL_PENDING:
+        record_failure(gene_id, f'duplicate_graph: evaluation pending for {EVAL_PENDING[key]}')
+        return False
+    EVAL_PENDING[key] = gene_id
+    return True
+
 def check4model2run(gene_id):
-    # model_path = os.path.join(str(GENERATION), f'{gene_id}_model.txt')
+    print(f'Checking for: SOTA_ROOT {VARIANT_DIR}/{MODEL}_{gene_id}.py')
+    check_exist = f'{VARIANT_DIR}/{MODEL}_{gene_id}.py'
     
-    print(f'Checking for: SOTA_ROOT ./models/network_{gene_id}.py')
-    model_path = f'{SOTA_ROOT}/models/network_{gene_id}.py'
-    if os.path.exists(model_path):
-        if GLOBAL_DATA[gene_id]['status'] != 'running eval':
-            submit_run(gene_id)
-            
+    # Check if the model file exists
+    if not os.path.isfile(check_exist):
+        print(f'\t☠ Model file does not exist for gene_id: {gene_id}, skipping evaluation.')
+        record_failure(gene_id, 'missing_model: generated model file is absent')
+        return
+
+    policy = load_candidate_policy(globals())
+    if policy is not None and not candidate_preflight(gene_id, policy):
+        return
+
+    submit_run(gene_id)
+
+def evaluation_job_node(job_id):
+    """Find the node of a one-node SLURM evaluation job, when available."""
+    if not job_id or LOCAL:
+        return None
+    try:
+        result = subprocess.run(
+            ['sacct', '-n', '-P', '-X', '-j', str(job_id), '-o', 'NodeList'],
+            capture_output=True, text=True)
+    except OSError:
+        return None
+    if result.returncode:
+        return None
+    lines = result.stdout.strip().splitlines()
+    node = lines[0].split('|')[0] if lines else ''
+    return node if re.fullmatch(r'[A-Za-z0-9._-]+', node) and node not in (
+        'None', 'Unknown', 'Pending') else None
+
+
+def retry_unavailable_gpu(gene_id, reason):
+    """Retry a FRED CUDA visibility failure, excluding its node when known."""
+    limit = globals().get('EVAL_GPU_RETRY_LIMIT', 0)
+    entry = GLOBAL_DATA[gene_id]
+    attempts = entry.get('gpu_retry_count', 0)
+    if LOCAL or attempts >= limit or not reason.startswith('gpu_unavailable:'):
+        return False
+
+    old_job = entry.get('results_job')
+    bad_node = evaluation_job_node(old_job)
+    excluded = set(entry.get('excluded_eval_nodes', ()))
+    if bad_node:
+        excluded.add(bad_node)
+    retry_number = attempts + 1
+    results_path = f'{SOTA_ROOT}/results/{gene_id}_results.csv'
+    archived_path = f'{SOTA_ROOT}/results/{gene_id}_gpu_retry_{retry_number}.csv'
+    try:
+        os.replace(results_path, archived_path)
+    except OSError as exc:
+        print(f'Cannot preserve failed GPU result for retry: {exc}', flush=True)
+        return False
+
+    entry.setdefault('gpu_retry_history', []).append({
+        'job_id': old_job, 'node': bad_node, 'reason': reason,
+        'result_csv': archived_path})
+    entry['gpu_retry_count'] = retry_number
+    entry['excluded_eval_nodes'] = sorted(excluded)
+    print(f'Retrying {gene_id} after {reason}; attempt {retry_number}/{limit}; '
+          f'excluding nodes {sorted(excluded)}', flush=True)
+    submit_run(gene_id, exclude_nodes=sorted(excluded))
+    return True
+
+
 def check4results(gene_id):
     def check4error(gene_id):
         job_id = GLOBAL_DATA[gene_id]['results_job']
@@ -394,7 +735,8 @@ def check4results(gene_id):
             else:
                 return state
         # there is no local output, so process with slurm
-        output_file = f'slurm-{job_id}.out'
+        output_file = f'{SLURM_OUTPUT_PATH}evaluation/slurm-{job_id}.out'
+        print(f"Checked Path: {output_file}")
         # Check if the output file exists
         if os.path.exists(output_file):
             with open(output_file, 'r') as file:
@@ -408,34 +750,75 @@ def check4results(gene_id):
                 
     job_done = check4error(gene_id)
     if job_done is True:
-        out_dir = str(GENERATION)
-        # The job saves the model results to a file f'{gene_id}_results.txt'
-        # results_path = os.path.join(out_dir, f'{gene_id}_results.txt')
-        results_path = f'{SOTA_ROOT}/results/{gene_id}_results.txt'
-        with open(results_path, 'r') as file:
-            results = file.read()
-        results = results.split(',')
-        fitness = [float(r.strip()) for r in results]
-        # TODO: get all features later
-        fitness = [fitness[0], fitness[1]]
-        fitness = tuple(fitness)
-        
-        GLOBAL_DATA[gene_id]['status'] = 'completed'
-        GLOBAL_DATA[gene_id]['fitness'] = fitness
+        out_dir = os.path.join(OUTPUT_DIR, str(GENERATION))
+        # The job saves the model results to a file f'{gene_id}_results.csv'
+        # results_path = os.path.join(out_dir, f'{gene_id}_results.csv')
+        results_path = f'{SOTA_ROOT}/results/{gene_id}_results.csv'
+        try:
+            with open(results_path, newline='') as file:
+                rows = list(csv.reader(file))
+            row = rows[-1]
+            if len(row) not in (len(FITNESS_WEIGHTS), len(FITNESS_WEIGHTS) + 1):
+                raise ValueError('wrong number of result columns')
+            fitness = tuple(float(value) for value in row[:len(FITNESS_WEIGHTS)])
+            if fitness == INVALID_FITNESS_MAX:
+                reason = (row[len(FITNESS_WEIGHTS)] if len(row) > len(FITNESS_WEIGHTS)
+                          and row[len(FITNESS_WEIGHTS)].strip()
+                          else 'candidate_failed: no reason supplied')
+                if is_unsupported_gpu_error(reason):
+                    reason = f'gpu_unsupported: {reason}'
+                if not retry_unavailable_gpu(gene_id, reason):
+                    retries = GLOBAL_DATA[gene_id].get('gpu_retry_count', 0)
+                    if reason.startswith('gpu_unavailable:') and retries:
+                        reason += f' (after {retries} GPU retries)'
+                    record_failure(gene_id, reason)
+            elif all(np.isfinite(value) for value in fitness):
+                if len(row) > len(FITNESS_WEIGHTS) and row[len(FITNESS_WEIGHTS)].strip():
+                    raise ValueError('successful result has a failure reason')
+                GLOBAL_DATA[gene_id].update(status='completed', fitness=fitness,
+                                            failure_reason=None)
+                key = GLOBAL_DATA[gene_id].get('evaluation_cache_key')
+                if key:
+                    EVAL_CACHE[key] = {'fitness': fitness, 'gene_id': gene_id}
+                    EVAL_PENDING.pop(key, None)
+            else:
+                raise ValueError('non-finite result outside failure sentinel')
+        except (OSError, ValueError, IndexError, csv.Error) as exc:
+            record_failure(gene_id, f'invalid_result: {exc}')
         # print(f'Model from Gene: {gene_id} Evaluated')
     elif job_done is False:
-        GLOBAL_DATA[gene_id]['status'] = 'completed'
-        GLOBAL_DATA[gene_id]['fitness'] = INVALID_FITNESS_MAX
+        job_id = GLOBAL_DATA[gene_id].get('results_job')
+        output_file = f'{SLURM_OUTPUT_PATH}evaluation/slurm-{job_id}.out'
+        try:
+            with open(output_file, encoding='utf-8', errors='replace') as stream:
+                output = stream.read()
+        except OSError:
+            output = GLOBAL_DATA[gene_id].get('local_output') or ''
+        if is_unsupported_gpu_error(output):
+            record_failure(gene_id, 'gpu_unsupported: evaluation GPU unsupported by PyTorch')
+        else:
+            record_failure(gene_id, 'evaluation_job_failed: SLURM or process error')
         # print(f'Model from Gene: {gene_id} Failed to Run')
     else:
         # print('Job Has Not Finished Running Yet...', flush=True)
         pass
+
+def cancel_eval_job(gene_id, reason):
+    job_id = GLOBAL_DATA[gene_id].get('results_job')
+    if LOCAL or not job_id:
+        return
+
+    result = subprocess.run(['scancel', str(job_id)], capture_output=True, text=True)
+    if result.returncode == 0:
+        print(f"\t‣ Cancelled eval job {job_id} for {gene_id}: {reason}", flush=True)
+    else:
+        stderr = result.stderr.strip()
+        print(f"\t☠ Failed to cancel eval job {job_id} for {gene_id}: {stderr}", flush=True)
+
+def check_and_update_fitness(population, timeout=EVAL_NO_PROGRESS_TIMEOUT_SECONDS, loop_delay=60):
+    """ This function submits jobs and then if submitted it checks for four possibilities.
     
-def check_and_update_fitness(population, timeout=3600*30, loop_delay=60*30):
-    """ 
-    This function submits jobs and then if submitted it checks for four possibilities.
-    
-    timeout: (int): seconds until the model run is killed and assigned the max error
+    timeout: (int): seconds without an evaluation result before the model job is killed
     loop_delay (int): seconds until iterating over the jobs
     
     for a job four are four possibilities:
@@ -459,9 +842,9 @@ def check_and_update_fitness(population, timeout=3600*30, loop_delay=60*30):
                                         'fitness':INVALID_FITNESS_MAX, 'start_time':time.time()}
             
             if GLOBAL_DATA[gene_id]['sub_flag']==False:
-                ind.fitness.values = INVALID_FITNESS_MAX # Max error
-                GLOBAL_DATA[gene_id]['status'] == "completed"
-                         
+                if not GLOBAL_DATA[gene_id].get('failure_reason'):
+                    record_failure(gene_id, 'submission_failed: no job was submitted')
+                ind.fitness.values = INVALID_FITNESS_MAX
             if ind.fitness.values == PLACEHOLDER_FITNESS:  # If fitness not assigned
                 # check for gene_id_model.txt file
                 if GLOBAL_DATA[gene_id]['status'] == 'subbed file':
@@ -473,23 +856,24 @@ def check_and_update_fitness(population, timeout=3600*30, loop_delay=60*30):
                     no_error_flag = check4results(gene_id) # here we look for the results file for gene_id
                     if no_error_flag == False:
                         print(f"LLM Failed for Gene: {gene_id}")
-                        ind.fitness.values = INVALID_FITNESS_MAX 
-                        GLOBAL_DATA[gene_id]['status'] = 'completed'
+                        record_failure(gene_id, 'evaluation_job_failed: SLURM or process error')
+                        ind.fitness.values = INVALID_FITNESS_MAX
                 
                 
                 if GLOBAL_DATA[gene_id]['status'] == "completed":
                     # Process results and assign fitness
                     fitness_tuple = GLOBAL_DATA[gene_id]['fitness']  # Implement this function
                     ind.fitness.values = fitness_tuple
-                elif time.time() - GLOBAL_DATA[gene_id]['start_time'] > timeout:
-                    print(f"Timeout for gene ID {gene_id}")
-                    ind.fitness.values = INVALID_FITNESS_MAX 
-                    GLOBAL_DATA[gene_id]['status'] = 'FAILED: TIMEOUT'
+                elif time.time() - GLOBAL_DATA[gene_id].get('eval_start_time', GLOBAL_DATA[gene_id]['start_time']) > timeout:
+                    print(f"Timeout for gene ID {gene_id} after {timeout} seconds without evaluation result")
+                    cancel_eval_job(gene_id, f"no evaluation result for {timeout} seconds")
+                    record_failure(gene_id, f'evaluation_timeout: no result after {timeout}s')
+                    ind.fitness.values = INVALID_FITNESS_MAX
                 else:
                     if 'results_job' not in GLOBAL_DATA[gene_id].keys():
-                        ind.fitness.values = INVALID_FITNESS_MAX # Max error
+                        record_failure(gene_id, 'submission_failed: no evaluation job id')
+                        ind.fitness.values = INVALID_FITNESS_MAX
                         print(f'\t☠ No Placeholder Fitness for: {gene_id}')
-                        GLOBAL_DATA[gene_id]['status'] == "completed"
                     else:
                         print(f"\t‣ Still Waiting On: Gene: {gene_id}", flush=True)
                         print_job_info(GLOBAL_DATA[gene_id])
@@ -518,7 +902,6 @@ def update_individual(ind, new_gene_id, old_gene_id=None, process_success=True, 
         Flag indicating if the process was successful. Default is True.
     process_type: str
         Type of process ('Mutation', 'Mating', etc.). Default is 'Mutation'.
-
     Returns
     -------
     ind:
@@ -529,10 +912,10 @@ def update_individual(ind, new_gene_id, old_gene_id=None, process_success=True, 
     if process_success:
         ind[0] = new_gene_id
         ind = creator.Individual([new_gene_id])
-        if old_gene_id is not None and old_gene_id in GLOBAL_DATA.keys():
+        if (load_candidate_policy(globals()) is None and old_gene_id is not None and
+                old_gene_id in GLOBAL_DATA):
             del GLOBAL_DATA[old_gene_id]
         print(f'\t☑ {operation}: {new_gene_id}')
-        # GLOBAL_DATA_ANCESTRY[new_gene_id] = {'SCORES':[], 'GENES':[], 'CROSS_OVERS':{}, 'MUTATE_TYPE':[]}
     else:
         print(f'\t☠ Failed {operation}: {new_gene_id}')
         if new_gene_id in GLOBAL_DATA.keys():
@@ -554,7 +937,7 @@ def delayed_mate_check(offspring):
                 new_gene_id, job_id = k, GLOBAL_DATA[k]["job_id"]
                 print(f'Delayed Mating Check: {new_gene_id}, LLM Job ID: {job_id}')
                 print(f'\t‣ Checking for Crossover Job Completion: {job_id} for {new_gene_id}')
-                job_done = check4job_completion(job_id)
+                job_done = check4job_completion(job_id, extension="evolution/")
 
                 if job_done:
                     print(f'\t‣ Model Files for {new_gene_id} are Loaded', flush=True) 
@@ -562,13 +945,12 @@ def delayed_mate_check(offspring):
                     print(f'\t‣ Error Loading Model Files for {new_gene_id}!!', flush=True)
 
                 failed_process = not (successful_sub_flag and job_done)
-                if failed_process:
-                    new_gene_id = LINKED_GENES[k]
-                    old_gene_id = k
-                else:
-                    new_gene_id = k
-                    old_gene_id = LINKED_GENES[k]
-                individual = update_individual(individual, new_gene_id, old_gene_id=old_gene_id, 
+                if failed_process and load_candidate_policy(globals()) is not None:
+                    record_failure(new_gene_id, operator_failure_reason(new_gene_id, 'crossover'))
+                    continue
+                # Same as delayed_mutate_check: on failure update_individual drops
+                # the child and restores the parent.
+                individual = update_individual(individual, new_gene_id, old_gene_id=LINKED_GENES[k],
                                                process_success=not failed_process, process_type='Mating')
 
     return offspring
@@ -584,14 +966,18 @@ def delayed_creation_check(offspring):
                     gene_id = k
                     job_id = GLOBAL_DATA[k]["job_id"]
                     print(f'Checking for Job Completion: {job_id} for {gene_id}', flush=True)
-                    job_done = check4job_completion(job_id)
+                    job_done = check4job_completion(job_id, extension="evolution/")
+                    if not job_done and load_candidate_policy(globals()) is not None:
+                        record_failure(gene_id, operator_failure_reason(gene_id, 'creation'))
+                elif load_candidate_policy(globals()) is not None:
+                    record_failure(k, operator_failure_reason(k, 'creation'))
                   
     return offspring
 
 def delayed_mutate_check(offspring):
     """
     Iterates through list of offspring and checks status of running mutation jobs.
-
+    
     Parameters
     ----------
     offspring: list
@@ -613,7 +999,7 @@ def delayed_mutate_check(offspring):
                     job_id = GLOBAL_DATA[k]["job_id"]
                     print(f'Delayed Mutation Check: {new_gene_id}, LLM Job ID: {job_id}', flush=True)
                     print(f'\t‣ Checking for Creation Job Completion: {job_id} for {new_gene_id}')
-                    job_done = check4job_completion(job_id)
+                    job_done = check4job_completion(job_id, extension="evolution/")
                     if job_done:
                         print(f'\t‣ Model Files for {new_gene_id} are Loaded') 
                     else: 
@@ -621,13 +1007,18 @@ def delayed_mutate_check(offspring):
 
                     failed_process = not (successful_sub_flag and job_done)
                     old_gene_id = LINKED_GENES[k]
+                    if failed_process and load_candidate_policy(globals()) is not None:
+                        record_failure(new_gene_id, operator_failure_reason(new_gene_id, 'mutation'))
+                        continue
                     individual = update_individual(individual, new_gene_id, old_gene_id=old_gene_id,
                                                    process_success=not failed_process, process_type='Mutation')
+                elif load_candidate_policy(globals()) is not None:
+                    record_failure(k, operator_failure_reason(k, 'mutation'))
                   
     return offspring
 
-def customCrossover(ind1, ind2):
-    def combine_elements(ind1, ind2, temp_min=0.05, temp_max=0.1):
+def customCrossover(ind1, ind2, llm_model):
+    def combine_elements(ind1, ind2, llm_model, temp_min=0.05, temp_max=0.1):
         """
         Combine elements of two individuals to create a new individual.
         Parameters:
@@ -635,7 +1026,9 @@ def customCrossover(ind1, ind2):
         Returns:
         str: The gene ID of the new individual.
         """
-        out_dir = str(GENERATION)
+        global GLOBAL_DATA
+        out_dir = os.path.join(OUTPUT_DIR, str(GENERATION))
+        config = load_yaml()
         # Retrieve gene IDs from the individuals
         gene_id_1 = ind1[0]
         gene_id_2 = ind2[0]
@@ -647,16 +1040,18 @@ def customCrossover(ind1, ind2):
         # Create the bash file for the new job
         file_path = os.path.join(out_dir, f'{new_gene_id}.sh')
         successful_sub_flag, job_id, local_output = submit_bash(file_path, 
-                                          input_filename_x=f'{SOTA_ROOT}/models/network_{gene_id_1}.py',
-                                          input_filename_y=f'{SOTA_ROOT}/models/network_{gene_id_2}.py',
-                                          output_filename=f'{SOTA_ROOT}/models/network_{new_gene_id}.py',
-                                          gpu=LLM_GPU,
-                                          python_file='src/llm_crossover.py', 
-                                          top_p=0.1, temperature=temperature)
+                                          input_filename_x=f'{VARIANT_DIR}/{MODEL}_{gene_id_1}.py',
+                                          input_filename_y=f'{VARIANT_DIR}/{MODEL}_{gene_id_2}.py',
+                                          output_filename=f'{VARIANT_DIR}/{MODEL}_{new_gene_id}.py',
+                                          gpu=config.get("LLM_GPU"),
+                                          python_file='src/llm_crossover.py',
+                                          job_name="crossover_operation",
+                                          top_p=0.1, llm_model=llm_model, temperature=temperature)
 
         # Update global data for the new individual
-        GLOBAL_DATA[new_gene_id] = {'sub_flag':successful_sub_flag, 'job_id':job_id, 
-                                    'status':'subbed file', 'fitness':None, 'start_time':time.time()}
+        GLOBAL_DATA[new_gene_id] = {'sub_flag':successful_sub_flag, 'job_id':job_id,
+                                    'status':'subbed file', 'fitness':None, 'start_time':time.time(),
+                                    'operator_type': 'crossover', 'local_output': local_output}
         
         if DELAYED_CHECK:
             GLOBAL_DATA[new_gene_id]['status'] = 'DELAYED_CHECK'
@@ -664,7 +1059,7 @@ def customCrossover(ind1, ind2):
         
         if successful_sub_flag:
             print(f'\t‣ Checking for Crossover Job Completion: {job_id} for {new_gene_id}')
-            job_done = check4job_completion(job_id, local_output)
+            job_done = check4job_completion(job_id, local_output, extension="evolution/")
             if job_done:
                 print(f'\t‣ Model Files for {new_gene_id} are Loaded')
             else: 
@@ -673,9 +1068,12 @@ def customCrossover(ind1, ind2):
         failed_process = True if (successful_sub_flag is False) or (job_done is False) else False
         # Return the new gene ID
         return new_gene_id, failed_process
-        
-    new_gene_id1, failed_process1 = combine_elements(ind1, ind2)
-    new_gene_id2, failed_process2 = combine_elements(ind2, ind1)
+    
+    global GLOBAL_DATA
+    global DELAYED_CHECK
+
+    new_gene_id1, failed_process1 = combine_elements(ind1, ind2, llm_model)
+    new_gene_id2, failed_process2 = combine_elements(ind2, ind1, llm_model)
     
     if DELAYED_CHECK:
         LINKED_GENES[new_gene_id1] = ind1[0]
@@ -695,45 +1093,49 @@ def customCrossover(ind1, ind2):
 
     return offspring1, offspring2
 
-def customMutation(individual, indpb, temp_min=0.02, temp_max=0.35):
+def customMutation(individual, llm_model, indpb,
+                   temp_min=_MUTATION_TEMPERATURE[0] if _MUTATION_TEMPERATURE else 0.02,
+                   temp_max=_MUTATION_TEMPERATURE[1] if _MUTATION_TEMPERATURE else 0.35):
     """
     Custom mutation function that randomly changes the temperature parameter of the individual's task and assigns a new ID.
-
     Parameters
     ----------
     individual: list 
         The individual to be mutated
     indpb: float 
         The probability of mutating each gene
-
     Returns
     -------
     individual:
         The mutated individual
     """
-    
+    print('customMutation, llm_model:', llm_model)
+
+    global DELAYED_CHECK
     # Check if mutation occurs (based on the mutation probability)
     # if random.random() < indpb: # TODO: connect this to temp
-    out_dir = str(GENERATION)
+    config = load_yaml()
     old_gene_id = individual[0]
     # Generate a new gene ID
     new_gene_id = generate_random_string(length=24)
-    print(f'Mutating: {old_gene_id} and Replaceing with: {new_gene_id}')
+    print(f'Mutating: {old_gene_id} and Replacing with: {new_gene_id}')
     # Name of the sh bash file
-    file_path = os.path.join(str(GENERATION), f'{new_gene_id}.sh')
+    file_path = os.path.join(OUTPUT_DIR, str(GENERATION), f'{new_gene_id}.sh')
     temperature = round(random.uniform(temp_min, temp_max), 2)
     successful_sub_flag, job_id, local_output = submit_bash(file_path, 
-                                              input_filename_x= f'{SOTA_ROOT}/models/network_{old_gene_id}.py',
-                                              output_filename = f'{SOTA_ROOT}/models/network_{new_gene_id}.py',
-                                              gpu=LLM_GPU,
-                                              python_file='src/llm_mutation.py', 
-                                              top_p=0.1, temperature=temperature)
+                                              input_filename_x= f'{VARIANT_DIR}/{MODEL}_{old_gene_id}.py',
+                                              output_filename = f'{VARIANT_DIR}/{MODEL}_{new_gene_id}.py',
+                                              gpu=config['gpu_selection'],
+                                              python_file='src/llm_mutation.py',
+                                              job_name="mutation_operation",
+                                              top_p=_MUTATION_TOP_P, llm_model=llm_model, temperature=temperature)
     
     # Update the individual with the new gene ID
     # individual[0] = new_gene_id
     # Update the global data with the new task
-    GLOBAL_DATA[new_gene_id] = {'sub_flag':successful_sub_flag, 'job_id':job_id, 
-                                'status':'subbed file', 'fitness':None, 'start_time':time.time()}
+    GLOBAL_DATA[new_gene_id] = {'sub_flag':successful_sub_flag, 'job_id':job_id,
+                                'status':'subbed file', 'fitness':None, 'start_time':time.time(),
+                                'operator_type': 'mutation', 'local_output': local_output}
     
     if DELAYED_CHECK:
         LINKED_GENES[new_gene_id] = individual[0]
@@ -744,7 +1146,7 @@ def customMutation(individual, indpb, temp_min=0.02, temp_max=0.35):
     
     if successful_sub_flag:
         print(f'\t‣ Checking for Mutation Job Completion: {job_id} for {new_gene_id}')
-        job_done = check4job_completion(job_id, local_output)
+        job_done = check4job_completion(job_id, local_output, extension="evolution/")
         if job_done:
             print(f'\t‣ Model Files for {new_gene_id} are Loaded')
         else: 
@@ -755,7 +1157,7 @@ def customMutation(individual, indpb, temp_min=0.02, temp_max=0.35):
     individual = update_individual(individual, new_gene_id, old_gene_id,
                                    process_success=(not failed_process), process_type='Mutation')
     return individual
-    
+
 def remove_duplicates(population):
     unique_individuals = []
     seen_chromosomes = set()
@@ -770,49 +1172,265 @@ def remove_duplicates(population):
     return unique_individuals
 
 # --- Checkpoint Functions --- #
-def save_checkpoint(gen, folder_name="checkpoints"):
-    os.makedirs(folder_name, exist_ok=True)
-    checkpoint_data = {
-        "GLOBAL_DATA": GLOBAL_DATA,
-        "GLOBAL_DATA_HIST": GLOBAL_DATA_HIST,
-        "population": population,
-        "hof": hof,
-        "GLOBAL_DATA_ANCESTRY":GLOBAL_DATA_ANCESTRY,
+_ACTIVE_FINGERPRINT = None
+
+def run_fingerprint():
+    """Identify the FRED protocol and inputs that must stay fixed across resume."""
+    global _ACTIVE_FINGERPRINT
+    if "RUN_CHECKPOINT_DIR" not in globals():
+        return None
+
+    from sota.FRED_LLM_GE.phase1_detection.protocol_fingerprint import compute_fingerprint
+    identity = compute_fingerprint(ROOT_DIR, SEED_FAMILY, RUN_TAG, SEED_NETWORK)
+    identity['evolution_settings'] = {
+        'num_generations': num_generations,
+        'start_population_size': start_population_size,
+        'population_size': population_size,
+        'offspring_size': offspring_size,
+        'num_elites': num_elites,
+        'max_refill_attempts': globals().get('FRED_MAX_REFILL_ATTEMPTS'),
+        'eval_gpu_constraint': globals().get('EVAL_GPU_CONSTRAINT'),
+        'eval_gpu_retry_limit': globals().get('EVAL_GPU_RETRY_LIMIT', 0),
+        'preserve_slurm_cuda_visible_devices': globals().get(
+            'PRESERVE_SLURM_CUDA_VISIBLE_DEVICES', False),
+        'fred_events': globals().get('FRED_EVENTS', ''),
     }
+    if _ACTIVE_FINGERPRINT is not None and identity != _ACTIVE_FINGERPRINT:
+        raise RuntimeError('FRED protocol changed during this run; refusing checkpoint update')
+    _ACTIVE_FINGERPRINT = identity
+    return identity
+
+def save_checkpoint(gen, folder_name="checkpoints", global_path=None, checkpoint_data=None):
+    fingerprint = run_fingerprint()
+    os.makedirs(folder_name, exist_ok=True)
     filename = os.path.join(folder_name, f'checkpoint_gen_{gen}.pkl')
+    if os.path.exists(filename):
+        with open(filename, 'rb') as file:
+            verify_fingerprint(pickle.load(file), filename, fingerprint)
+
+    if global_path is not None:
+        os.makedirs(global_path, exist_ok=True)
+        global_file = os.path.join(global_path, f'global_gen_{gen}.pkl')
+        if os.path.exists(global_file):
+            with open(global_file, "rb") as file:
+                try:
+                    stored_global_data = pickle.load(file)
+                except EOFError:
+                    stored_global_data = {}  
+            verify_fingerprint(stored_global_data, global_file, fingerprint)
+        else:
+            stored_global_data = {}
+
+
+        print("ASSIGNING STORED GLOBAL DATA")
+
+        if stored_global_data:
+            print("Global data found, updating to file")
+            stored_global_data["GLOBAL_DATA"].update(GLOBAL_DATA)
+            stored_global_data["GLOBAL_DATA_HIST"].update(GLOBAL_DATA_HIST)
+            stored_global_data["GLOBAL_DATA_ANCESTRY"].update(GLOBAL_DATA_ANCESTRY)
+            if load_candidate_policy(globals()) is not None:
+                stored_global_data.setdefault("EVAL_CACHE", {}).update(EVAL_CACHE)
+        else:
+            print("No global data found, saving to a new file")
+            stored_global_data = {
+                "GLOBAL_DATA": GLOBAL_DATA,
+                "GLOBAL_DATA_HIST": GLOBAL_DATA_HIST,
+                "GLOBAL_DATA_ANCESTRY": GLOBAL_DATA_ANCESTRY,
+            }
+            if load_candidate_policy(globals()) is not None:
+                stored_global_data["EVAL_CACHE"] = EVAL_CACHE
+        if fingerprint is not None:
+            stored_global_data['protocol_fingerprint'] = fingerprint
+
+        with open(global_file, 'wb') as file:
+            pickle.dump(stored_global_data, file)
+        print(f'Global data saved as {global_file}')
+
+    if checkpoint_data is None:
+        checkpoint_data = {
+            "population": population,
+            "hof": hof, 
+        }
+    if fingerprint is not None:
+        checkpoint_data = dict(checkpoint_data, protocol_fingerprint=fingerprint)
     with open(filename, 'wb') as file:
         pickle.dump(checkpoint_data, file)
-    print(f"Checkpoint saved as {filename}")
+    print(f"Population data saved as {filename}")
 
-def load_checkpoint(folder_name="checkpoints", checkpoint_file=None):
-    if not os.path.exists(folder_name):
-        return None, None
+GEN_PATTERNS = {
+    "checkpoint": re.compile(r"^checkpoint_gen_(\d+)\.pkl$"),
+    "global": re.compile(r"^global_gen_(\d+)\.pkl$"),
+}
+
+def extract_generation(filename, kind):
+    """Parse generation number from a checkpoint/global filename; return None if it doesn't match."""
+    matcher = GEN_PATTERNS[kind].match(os.path.basename(filename))
+    return int(matcher.group(1)) if matcher else None
+
+def load_checkpoint(folder_name="checkpoints", checkpoint_file=None, global_path="checkpoints", global_file=None):
+    fingerprint = run_fingerprint()
+    if fingerprint is not None and os.path.exists(folder_name) != os.path.exists(global_path):
+        raise RuntimeError('FRED checkpoint is incomplete: population and global paths must both exist')
+    if not os.path.exists(folder_name) or not os.path.exists(global_path):
+        print("Path does not exist, returning none for checkpoints")
+        return None, None, None
+
+    population_data = None
+    start_gen = 0
+    global_data = {}
+
     if checkpoint_file is None:
-        checkpoint_files = sorted(os.listdir(folder_name), reverse=True)
+        checkpoint_candidates = [f for f in os.listdir(folder_name) if extract_generation(f, "checkpoint") is not None]
+        checkpoint_files = sorted(checkpoint_candidates, key=lambda f: extract_generation(f, "checkpoint"), reverse=True)
         checkpoint_file = checkpoint_files[0] if checkpoint_files else None
     if checkpoint_file:
         filepath = os.path.join(folder_name, checkpoint_file)
         with open(filepath, 'rb') as file:
-            checkpoint_data = pickle.load(file)
-        print(f"Loaded checkpoint from {filepath}")
-        start_gen = int(checkpoint_file.split('_')[2].split('.')[0])
-        start_gen = start_gen + 1
-        return checkpoint_data, start_gen
-    return None, None
+            population_data = pickle.load(file)
+        verify_fingerprint(population_data, filepath, fingerprint)
+        print(f"Loaded population data from {filepath}")
+        start_gen = extract_generation(checkpoint_file, "checkpoint") + 1
+
+    if global_file is None:
+        global_candidates = [f for f in os.listdir(global_path) if extract_generation(f, "global") is not None]
+        global_files = sorted(global_candidates, key=lambda f: extract_generation(f, "global"), reverse=True)
+        global_file = global_files[0] if global_files else None
+    if global_file:
+        filepath = os.path.join(global_path, global_file)
+        with open(filepath, 'rb') as file:
+            global_data = pickle.load(file)
+        verify_fingerprint(global_data, filepath, fingerprint)
+        print(f"Loaded global data from {filepath}")
+
+    if fingerprint is not None and bool(population_data) != bool(global_data):
+        raise RuntimeError('FRED checkpoint is incomplete: population and global data must both exist')
+    if fingerprint is not None and checkpoint_file and global_file:
+        if extract_generation(checkpoint_file, 'checkpoint') != extract_generation(global_file, 'global'):
+            raise RuntimeError('FRED checkpoint generations do not match')
+
+    return population_data, start_gen, global_data
+
+def select_elites(pop, k):
+    """SPEA2 elites, optionally reserving one slot for the most accurate individual.
+
+    SPEA2's density step uses raw objective values, so a large-valued objective
+    such as parameter count decides it and the most accurate model can be lost.
+    With KEEP_BEST_ELITE, the best individual by the first objective (ties broken
+    by the next ones) is always kept and SPEA2 picks the remaining k - 1.
+    """
+    if not globals().get("KEEP_BEST_ELITE", False) or k < 1 or not pop:
+        return tools.selSPEA2(pop, k)
+    best = tools.selBest(pop, 1)[0]
+    rest = [ind for ind in pop if ind[0] != best[0]]
+    return [best] + tools.selSPEA2(rest, min(k - 1, len(rest)))
 
 def true_nsga2(pop, k):
     pop = tools.selNSGA2(pop, len(pop)) # 10 diff
-    new_pop = tools.selTournamentDCD(pop, k) # mults of 4
-    return new_pop
+    # selTournamentDCD needs a multiple of 4, so round up and trim back to k
+    # instead of rounding down (3 survivors used to select 0 offspring).
+    k4 = -(-k // 4) * 4
+    pop = k4 * pop
+    new_pop = tools.selTournamentDCD(pop, k4) # mults of 4
+    return new_pop[:k]
 
-# Error Handling 
-def createPopulation():
-    start_gen = 0
-    box_print("CREATING POPULATION FROM SEED CODE")
-    population = toolbox.population(n=start_population_size)
-    box_print("Batch Checking Created Genes", print_bbox_len=60, new_line_end=False)
-    delayed_creation_check(population)
-    hof = tools.HallOfFame(hof_size)
+def create_population(n, llm_model):
+    individual_func = partial(toolbox.individual, llm_model=llm_model)
+    return tools.initRepeat(list, individual_func, n)
+
+
+def distinct_built_population(individuals, policy):
+    """Keep one successful individual per effective built graph, in input order."""
+    unique = []
+    seen = set()
+    for individual in individuals:
+        entry = GLOBAL_DATA.get(individual[0], {})
+        if entry.get('fitness') in (None, INVALID_FITNESS_MAX) or entry.get('failure_reason'):
+            continue
+        graph_hash = entry.get('architecture_hash')
+        if graph_hash is None:
+            path = f'{VARIANT_DIR}/{MODEL}_{individual[0]}.py'
+            graph_hash, params = policy.built_architecture(path)
+            entry.update(architecture_hash=graph_hash, architecture_params=params)
+        if graph_hash not in seen:
+            seen.add(graph_hash)
+            unique.append(individual)
+    return unique
+
+
+def write_run_status(status):
+    run_root = globals().get('RUN_ROOT')
+    if run_root:
+        os.makedirs(run_root, exist_ok=True)
+        with open(os.path.join(run_root, 'status.json'), 'w') as stream:
+            json.dump(status, stream, indent=2)
+
+
+def write_depleted_status(generation, found, target, attempts):
+    message = (f'depleted: generation {generation} has {found}/{target} distinct successful '
+               f'built graphs after {attempts} refill attempts')
+    write_run_status({'status': 'depleted', 'generation': generation, 'distinct_graphs': found,
+                      'target': target, 'refill_attempts': attempts})
+    raise RuntimeError(message)
+
+
+def refill_initial_population(individuals, target, llm_model):
+    """Start YOLO11 generation 0 with distinct built graphs or stop clearly."""
+    global GEN_COUNT
+    policy = load_candidate_policy(globals())
+    if policy is None:
+        return individuals
+    GEN_COUNT = 0  # Refill mutations need lineage; EoT remains disabled at generation 0.
+    generation = 0
+    population = distinct_built_population(individuals, policy)
+    limit = globals().get('FRED_MAX_REFILL_ATTEMPTS', 3 * target)
+    attempts = 0
+    all_fresh = []
+    while len(population) < target and attempts < limit:
+        if not population:
+            log_failure_counts(generation, [*individuals, *all_fresh])
+            write_depleted_status(generation, 0, target, attempts)
+        count = min(target - len(population), limit - attempts)
+        fresh = []
+        for _ in range(count):
+            child = toolbox.clone(random.choice(population))
+            fresh.append(toolbox.mutate(individual=child, llm_model=llm_model))
+        attempts += count
+        delayed_mutate_check(fresh)
+        for child in fresh:
+            child.fitness.values = PLACEHOLDER_FITNESS
+        check_and_update_fitness(fresh)
+        all_fresh.extend(fresh)
+        population = distinct_built_population([*population, *fresh], policy)
+        print(f'Generation {generation} distinct graphs: {len(population)}/{target}; '
+              f'refill attempts: {attempts}/{limit}', flush=True)
+    if len(population) < target:
+        log_failure_counts(generation, [*individuals, *all_fresh])
+        write_depleted_status(generation, len(population), target, attempts)
+    log_failure_counts(generation, [*individuals, *all_fresh])
+    return population
+
+
+def add_stock_seed_to_initial_population(population):
+    """Give a FRED stock seed a normal candidate ID and evaluation job.
+
+    The copy is byte-for-byte, so Python seeds and YAML seeds use the same
+    candidate_runner path as their LLM-created descendants. The standalone
+    three-seed baseline remains independent of this single-seed GE individual.
+    """
+    if "SEED_FAMILY" not in globals():
+        return population
+    gene_id = "seed"
+    os.makedirs(VARIANT_DIR, exist_ok=True)
+    target = os.path.join(VARIANT_DIR, f"{MODEL}_{gene_id}.py")
+    if os.path.exists(target) or gene_id in GLOBAL_DATA:
+        raise RuntimeError(f"Stock seed already exists in a fresh run: {target}; use a fresh run tag")
+    shutil.copyfile(SEED_NETWORK, target)
+    GLOBAL_DATA[gene_id] = {"sub_flag": True, "job_id": None,
+                            "status": "subbed file", "fitness": None,
+                            "start_time": time.time(), "origin": "stock_seed"}
+    GLOBAL_DATA_ANCESTRY[gene_id] = {"GENES": [gene_id], "MUTATE_TYPE": ["STOCK_SEED"]}
+    return [creator.Individual([gene_id]), *population]
 
 # Define the problem
 creator.create("FitnessMulti", base.Fitness, weights=FITNESS_WEIGHTS)  # Adjust weights as needed
@@ -821,53 +1439,125 @@ creator.create("Individual", list, fitness=creator.FitnessMulti, file_id=None)
 # Initialize the toolbox
 toolbox = base.Toolbox()
 toolbox.register("individual", create_individual, creator.Individual)
-toolbox.register("population", tools.initRepeat, list, toolbox.individual)
+toolbox.register("population", create_population)
 toolbox.register("evaluate", evalModel)
 toolbox.register("mate", customCrossover)
 toolbox.register("mutate", customMutation, indpb=0.2)
 toolbox.register("select", true_nsga2)
 
 # TODO: start using percent diff of train acc vs val test acc as an over fitt metric 
+
 # 40398682
 GEN_COUNT = -1
 TOP_N_GENES = None
 LINKED_GENES = {}
 GLOBAL_DATA = {}
 GLOBAL_DATA_HIST = {}
+EVAL_CACHE = {}
+EVAL_PENDING = {}
 GLOBAL_DATA_ANCESTRY = {}
+GLOBAL_DATA_ANCESTRY[MODEL] = {'GENES':[MODEL], 'MUTATE_TYPE':["CREATED"]}
+
 # Main Evolution Loop
 if __name__ == "__main__":
+    # make output directory
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    # Set Cluter Configurations
     parser = argparse.ArgumentParser(description='Run Generation')
     # Add arguments
-    parser.add_argument('checkpoints', type=str, help='Save Dir')
+    parser.add_argument('--checkpoints', type=str, help='Save Dir')
+    parser.add_argument('--llm_model', type=str, help='Which LLM to use', default=DEFAULT_LLM_MODEL)
+    parser.add_argument('--global_path', type=str, help='Path to global variables', default=ROOT_DIR)
+    parser.add_argument('--prompt_group', type=str, help='Prompt group or glob (relative to templates/)', default=None)
     # Parse the arguments
     args = parser.parse_args()
+    llm_model = args.llm_model
+
+    # run.sh supplies legacy checkpoint names. An explicit FRED run tag keeps
+    # both checkpoint files in the same experiment-specific directory.
+    if "RUN_CHECKPOINT_DIR" in globals():
+        if not RUN_CHECKPOINT_DIR:
+            parser.error(
+                "set a fresh FRED_RUN_TAG, e.g. yolo11_20261017_eot0_trial1"
+            )
+        args.checkpoints = RUN_CHECKPOINT_DIR
+        args.global_path = RUN_CHECKPOINT_DIR
+        print(f"FRED run tag: {RUN_TAG}; checkpoints: {RUN_CHECKPOINT_DIR}", flush=True)
+
+    PROMPT_GLOB = resolve_prompt_glob(args.prompt_group)
+
     print(DNA_TXT)
-    checkpoint, start_gen = load_checkpoint(folder_name=args.checkpoints)
-    if checkpoint:
-        box_print("LOADING CHECKPOINT")
-        GLOBAL_DATA = checkpoint["GLOBAL_DATA"]
-        GLOBAL_DATA_HIST = checkpoint["GLOBAL_DATA_HIST"]
-        GLOBAL_DATA_ANCESTRY = checkpoint["GLOBAL_DATA_ANCESTRY"]
-        population = checkpoint["population"]
-        hof = checkpoint["hof"]
+    print("ISLAND llm_model: ", llm_model)
+    print(f"Prompt glob: {PROMPT_GLOB}")
+    if load_candidate_policy(globals()) is not None:
+        print(f"FRED generation limit: {num_generations - 1} evolutionary generations; "
+              f"LLM server job: {os.getenv('LLMGE_SERVER_JOB_ID', '<not supplied>')}", flush=True)
+
+    if AVAILABLE_LLM_MODELS and (not llm_model or llm_model not in AVAILABLE_LLM_MODELS):
+        print("Error in Island Generation: No LLM specified. Exiting script")
+        exit(1)
+
+    policy = load_candidate_policy(globals())
+    if policy is not None and hasattr(policy, 'validate_run'):
+        policy.validate_run(SOTA_ROOT, run_fingerprint())
+    population_data, start_gen, global_data = load_checkpoint(folder_name=args.checkpoints, global_path=args.global_path)
+    if population_data:
+        box_print("CHECKPOINT LOADED")
+        GLOBAL_DATA = global_data["GLOBAL_DATA"]
+        GLOBAL_DATA_HIST = global_data["GLOBAL_DATA_HIST"]
+        GLOBAL_DATA_ANCESTRY = global_data["GLOBAL_DATA_ANCESTRY"]
+        if load_candidate_policy(globals()) is not None:
+            from sota.FRED_LLM_GE.phase1_detection.ancestry_recovery import recover_population_ancestry
+            GLOBAL_DATA_ANCESTRY, repaired = recover_population_ancestry(
+                population_data["population"], GLOBAL_DATA_ANCESTRY, ROOT_DIR, OUTPUT_DIR,
+                VARIANT_DIR, MODEL, PROMPT_GLOB, CONSTANT_RULES_PATH)
+            if repaired:
+                print(f"Recovered ancestry for generation-0 refill candidates: {repaired}",
+                      flush=True)
+        EVAL_CACHE = global_data.get("EVAL_CACHE", {})
+        EVAL_PENDING = {}
+        population = population_data["population"]
+        hof = population_data["hof"]
     else:
         # Create an initial population
-        start_gen = 0
+        start_gen = 1
         box_print("CREATING POPULATION FROM SEED CODE")
-        population = toolbox.population(n=start_population_size)
+        initial_mutations = start_population_size - int("SEED_FAMILY" in globals())
+        if initial_mutations < 0:
+            raise ValueError("start_population_size must include a slot for the stock seed")
+        population = toolbox.population(n=initial_mutations, llm_model=llm_model)
         box_print("Batch Checking Created Genes", print_bbox_len=60, new_line_end=False)
         delayed_creation_check(population)
-        hof = tools.HallOfFame(hof_size)
+        population = add_stock_seed_to_initial_population(population)
+        hof = tools.ParetoFront()
 
     # Evaluate the entire population
     for ind in population:
         ind.fitness.values = PLACEHOLDER_FITNESS
         
     check_and_update_fitness(population)
-    # print_ancestry(GLOBAL_DATA_ANCESTRY)
+    if not population_data:
+        log_failure_counts(0, population)
+        if "SEED_FAMILY" in globals():
+            if GLOBAL_DATA["seed"]["fitness"] == INVALID_FITNESS_MAX:
+                raise RuntimeError("Stock seed failed evaluation; generation 0 was not checkpointed")
+            if load_candidate_policy(globals()) is not None:
+                population = refill_initial_population(
+                    population, start_population_size, llm_model)
+            hof.update(population)
+            save_checkpoint(0, folder_name=args.checkpoints, global_path=args.global_path)
     # Evolution
-    for gen in range(start_gen, num_generations):
+    paused_for_server = False
+    for gen in range(start_gen, num_generations if migration_gen == 0 else ((start_gen + migration_gen - 1) // migration_gen) * migration_gen + 1):
+        if load_candidate_policy(globals()) is not None:
+            try:
+                check_server_window()
+            except ServerWindowClosed as exc:
+                print(f'paused_for_server_refresh: {exc}; resume from the previous checkpoint',
+                      flush=True)
+                paused_for_server = True
+                break
         GEN_COUNT = gen
         TOP_N_GENES = tools.selSPEA2(population, NUM_EOT_ELITES)
         box_print(f"STARTING GENERATION: {gen}", new_line_end=False)
@@ -875,27 +1565,53 @@ if __name__ == "__main__":
         box_print(f"Invalid Removal", print_bbox_len=60, new_line_end=False)
         # Remove individuals with placeholder fitness
         population = [ind for ind in population if ind.fitness.values != INVALID_FITNESS_MAX]
+
+        '''
+        IF POPULATION IS LESS THAN NUM_ELITE INDIVIDUALS, GENERATE MORE FROM SCRATCH
+         * todo: clean up this code/consolidate with previous code *
+        '''
+
+        box_print("CURRENT POPULATION SIZE:", len(population))
+        while len(population) < num_elites:
+            print("MINIMUM NUMBER OF IND NOT ACHIEVED, TRYING AGAIN")
+            if "SEED_FAMILY" in globals():
+                fresh = toolbox.population(
+                    n=max(start_population_size - len(population), num_elites - len(population)),
+                    llm_model=llm_model)
+                delayed_creation_check(fresh)
+                for ind in fresh:
+                    ind.fitness.values = PLACEHOLDER_FITNESS
+                check_and_update_fitness(fresh)
+                log_failure_counts(gen, fresh)
+                population.extend(ind for ind in fresh if ind.fitness.values != INVALID_FITNESS_MAX)
+                continue
+            GEN_COUNT = -1
+            TOP_N_GENES = None
+            LINKED_GENES = {}
+            GLOBAL_DATA = {}
+            GLOBAL_DATA_HIST = {}
+            GLOBAL_DATA_ANCESTRY = {}
+            start_gen = 0
+            population = toolbox.population(n=start_population_size, llm_model=llm_model)
+            delayed_creation_check(population)
+            for ind in population:
+                ind.fitness.values = PLACEHOLDER_FITNESS
+            check_and_update_fitness(population)
+            log_failure_counts(gen, population)
+            population = [ind for ind in population if ind.fitness.values != INVALID_FITNESS_MAX]
+            box_print("CURRENT POPULATION SIZE:", len(population))
+
         print_population(population, GLOBAL_DATA)
         # Select the next generation's parents
         box_print(f"Selection", print_bbox_len=60, new_line_end=False)
         # These bypass the mutation and cross-over so we dont lose them
-        
-        # This Line right here is causing the error
-        # Add Condtional here to check population size
-        count = 0
-        for i in range(5):
-            if len(population) == 0:
-                createPopulation()
-            else:
-                break
 
-        if len(population) == 0:
-            exit() 
-        
-        elites = tools.selSPEA2(population, num_elites)
+        elites = select_elites(population, num_elites)
 
         # Select the next generation's parents
-        offspring = toolbox.select(population, population_size)
+        offspring_count = min(len(population), globals().get("offspring_size", population_size))
+        print(f"Selecting {offspring_count} offspring")
+        offspring = toolbox.select(population, offspring_count)
         
         print_population(offspring, GLOBAL_DATA)
         
@@ -905,18 +1621,13 @@ if __name__ == "__main__":
         offspring = list(map(toolbox.clone, offspring))
         GLOBAL_DATA_HIST.update(GLOBAL_DATA.copy())
 
-        # box_print(f"GLOBAL_DATA_ANCESTRY", new_line_end=False)
-        # print_ancestry(GLOBAL_DATA_ANCESTRY)
         # Apply crossover on the offspring
         box_print("Mating", print_bbox_len=60, new_line_end=False)
         for child1, child2 in zip(offspring[::2], offspring[1::2]):
             if random.random() < crossover_probability:
-                child1, child2 = toolbox.mate(child1, child2)
+                child1, child2 = toolbox.mate(child1, child2, llm_model=llm_model)
                 del child1.fitness.values
                 del child2.fitness.values 
-                
-        # box_print(f"GLOBAL_DATA_ANCESTRY", new_line_end=False)
-        # print_ancestry(GLOBAL_DATA_ANCESTRY)
                 
         box_print("Batch Checking Mated Genes", print_bbox_len=60, new_line_end=False)       
         offspring = delayed_mate_check(offspring)
@@ -925,8 +1636,11 @@ if __name__ == "__main__":
         # Apply mutation on the offspring
         box_print("Mutating", print_bbox_len=60, new_line_end=False)
         for mutant in offspring:
+            if (load_candidate_policy(globals()) is not None and
+                    GLOBAL_DATA.get(mutant[0], {}).get('failure_reason')):
+                continue
             if random.random() < mutation_probability:
-                toolbox.mutate(mutant)
+                toolbox.mutate(individual=mutant, llm_model=llm_model)
                 del mutant.fitness.values
                 
         box_print(f"GLOBAL_DATA_ANCESTRY", new_line_end=False)
@@ -961,18 +1675,24 @@ if __name__ == "__main__":
 
         GLOBAL_DATA_HIST.update(GLOBAL_DATA.copy())
         check_and_update_fitness(offspring)
+        log_failure_counts(gen, offspring)
         GLOBAL_DATA_HIST.update(GLOBAL_DATA.copy())
         # Replace the old population with the offspring
         population[:] = offspring
         # Gather all the fitnesses in one list and print the stats
         print_scores(population, FITNESS_WEIGHTS)
         hof.update(population)
-        save_checkpoint(gen, folder_name=args.checkpoints)
+        save_checkpoint(gen, folder_name=args.checkpoints, global_path=args.global_path)
+        write_run_status({'status': 'running', 'last_completed_generation': gen})
         LINKED_GENES = {}
         # mutate x prompts
-        mutate_prompts()
+        # mutate_prompts()
+
+        best_ind = tools.selBest(population, 1)[0]
+        print(f"Finished Generation {gen}")
+        print(f"Best Individual: {best_ind}")
+        print(f"Best Fitness: {best_ind.fitness.values}")
         
-    print("-- End of Evolution --")
-    best_ind = tools.selBest(population, 1)[0]
-    print(f"Best Individual: {best_ind}")
-    print(f"Best Fitness: {best_ind.fitness.values}")
+    if not paused_for_server:
+        write_run_status({'status': 'complete', 'last_completed_generation': num_generations - 1})
+    print("-- Paused for server refresh --" if paused_for_server else "-- End of Era --")

@@ -1,0 +1,11 @@
+{
+  "model": "g05_slot4_p01",
+  "source_directory": "/storage/ice1/3/8/mgrushina3/llm-guided-evolution-object-detection/fred_runs/faster_rcnn_scratch_20261115_eot0_v2_1280procedure/tasks/g05_slot4_p01",
+  "checkpoint_type": "Completed 20-epoch evolution search checkpoint, seed 0; not a final-retraining checkpoint",
+  "sha256": {
+    "source.py": "2da7e6996c450b4b0c78211cccc62354bb30456d9ac382ea95a1d15b0ebe5fc8",
+    "model.pt": "0ac4cad394354e0e177bf672eb28b5e802bcae09209cb8d25d8b67765bdcfe03",
+    "resolved.json": "1fdc3631bff0c4fee652e31f8f04c99dbe9f1c348c97ea5f2b9457689043ebd3",
+    "result.json": "9807dc0a090961bf9c395827a50741017ca8ee59506fe15b7e8aecd4911a8e1e"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "architecture_hash": "a072333ca06f4e6025a9cad1b02828d284b9a82becafc082bc65958a3e619471",
+  "candidate_hash": "66fcd3ea3e2ddbf9a5ec43b1eb1f29367753a9bac91b5b22c3a7b688601b4316",
+  "identity": "45f63569dec163ed434a1fab8a1b39a1d84f7dcb908b41d333a918a0a092ad00",
+  "initialization": {
+    "checkpoint": null,
+    "initial_state_sha256": "9e9633c9a9b1bbaf9591285419386c1e5c8c6a86d422cb7858c416e8c83e5de2",
+    "policy": "deterministic_framework_random_initialization",
+    "pretrained": false,
+    "seed": 0
+  },
+  "params": 28957013
+}
