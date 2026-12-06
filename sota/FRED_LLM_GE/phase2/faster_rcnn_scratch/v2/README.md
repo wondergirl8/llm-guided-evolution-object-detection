@@ -77,3 +77,42 @@ Resolution changes compute without changing parameter count. Runtime and peak
 memory are reported, but are not additional Pareto objectives. All three AP /
 parameter objectives remain unchanged. Twenty epochs is the chosen budget,
 not a guarantee of convergence or paper reproduction.
+
+
+## Per-epoch training/validation loss and mAP logging
+
+Pull the latest `faster-r-cnn-implementation` branch. The implementation is here
+in `phase2/faster_rcnn_scratch/v2`, not the legacy seed training script:
+
+- `loss_epochs.py`: fixed-budget epoch orchestration, sample-weighted training
+  and validation checkpoint losses, component logs, CSV/JSON and loss/AP plots.
+- `monitoring.py`: per-epoch AP evaluation and optional validation-patience mode.
+- `worker.py`: connects the logger to resumable training and official testing.
+- `cli.py` / `final_only.py`: freeze the explicit logging/seeds/data recipe.
+
+For a fresh fixed-budget batch (after verifying data/environment/GPU readiness):
+
+```bash
+.venv/bin/python -m sota.FRED_LLM_GE.phase2.faster_rcnn_scratch.v2.cli launch \
+  --tag faster_rcnn_scratch_YYYYMMDD_eot0_v2_unique_logger_run \
+  --final-from /absolute/path/to/stopped/generation8/search \
+  --final-model g05_slot4_p01 --selection-generation 8 \
+  --final-epochs 50 --final-seeds 5 6 --training-subset 152 \
+  --epoch-losses --submit
+```
+
+Replace YYYYMMDD and use a fresh tag; omit `--submit` for a preview. P6 uses
+`--final-model g05_slot0_p01`. `--epoch-losses` records both loss and mAP each
+completed epoch. Do not add `--validation-patience` for fixed-budget training.
+Data: 152 official challenging-training sequences at step 5, fixed 20 held-out
+sequences at step 10, width 1280. Official testing happens after the final epoch.
+Each task writes `loss_curves.png/json/csv` and `learning_curves.png/json`.
+Losses are evaluated on complete sampled partitions at the same fixed checkpoint,
+with gradients disabled and model/RNG state preserved. They are not last-batch
+training loss. Individual RPN/RoI loss components are retained in JSON.
+
+The source run, verified dataset exports, CUDA/MMDetection environments and
+Matplotlib are still prerequisites; Git does not contain those runtime artifacts.
+Pulling source updates does not change already frozen runs or retroactively add
+missing historical loss values. Existing runs need a validated migration rather
+than edits to their frozen protocols/checkpoint identities.

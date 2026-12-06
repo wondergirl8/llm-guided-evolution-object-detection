@@ -20,6 +20,8 @@ STOP = False
 
 def task_epochs(protocol, task):
     epochs = protocol.get('final_epochs', protocol.get('epochs', 20)) if task['kind'] == 'final' else protocol.get('epochs', 20)
+    if task['kind'] == 'final':
+        epochs = protocol.get('seed_epoch_budgets', {}).get(str(task['seed']), epochs)
     if type(epochs) is not int or epochs < 1:
         raise ValueError('Invalid epoch budget')
     return epochs
@@ -155,6 +157,7 @@ def execute(run, task_id):
         if task['kind'] == 'final':
             faster_rcnn_command(run, task_id)  # Same gate as the shared CLI, before training.
         epochs = task_epochs(protocol, task)
+        maximum_epochs = epochs
         identity = task_identity(run, task, manifest)
         result_path = task_dir / 'result.json'
         if result_path.exists():
@@ -217,12 +220,28 @@ def execute(run, task_id):
                 resources(task_dir)
 
             args = SimpleNamespace(epochs=epochs, batch_size=2, **protocol['optimizer'])
-            stats = train(model, resized_data(data, genes['img_width']), args,
-                          resume_state=saved, progress_callback=save, should_stop=lambda: STOP)
+            if protocol.get('epoch_losses') and task['kind'] == 'final':
+                from .loss_epochs import train_with_losses
+                stats = train_with_losses(run, task_dir, model, resized_data(data, genes['img_width']),
+                    args, saved, genes, protocol, identity, save, lambda: STOP)
+            elif protocol.get('epoch_monitoring') and task['kind'] == 'final':
+                from .monitoring import train_monitored
+                stats = train_monitored(run, task_dir, model, resized_data(data, genes['img_width']),
+                    args, saved, genes, protocol, identity, initialization, save, lambda: STOP)
+            else:
+                stats = train(model, resized_data(data, genes['img_width']), args,
+                              resume_state=saved, progress_callback=save, should_stop=lambda: STOP)
             training_seconds = stats['training_seconds']
             atomic_torch(weights, {'state_dict': model.state_dict(), 'identity': identity,
                                   'initialization': initialization, 'training_seconds': training_seconds})
             del data, saved
+        trained_epochs = epochs
+        if protocol.get('epoch_monitoring'):
+            selection_record = common.read(task_dir / 'selection.json')
+            if selection_record['identity'] != identity:
+                raise ValueError('Epoch selection provenance mismatch')
+            trained_epochs = selection_record['completed_epochs']
+            epochs = selection_record['selected_epoch']
         adapter = adapter_for(model, genes, protocol['optimizer'], initialization)
         frames, expected = [], []
         is_final = task['kind'] == 'final'
@@ -257,7 +276,10 @@ def execute(run, task_id):
                                                       'stage': 'test' if is_final else 'validation'})
         metadata = {
             'dataset_revision': REVISION, 'manifest_identity': manifest['protocol_sha256'],
-            'split_identity': 'official_challenging_152_train_20_val' if not is_final else 'official_challenging_172_train_59_test',
+            'split_identity': ('official_challenging_152_train_20_val_selected_59_test'
+                               if len(training_records) == 152 and is_final else
+                               'official_challenging_152_train_20_val' if not is_final else
+                               'official_challenging_172_train_59_test'),
             'annotation_policy': 'fred_coordinates_txt_clipped_to_image',
             'model_identity': common.sha(task_dir / 'source.py'), 'checkpoint_identity': checkpoint_sha,
             'code_revision': manifest['git_commit'], 'postprocessing': adapter.postprocessing(settings),
@@ -265,6 +287,7 @@ def execute(run, task_id):
             'project_split': 'held_out_test' if is_final else 'validation',
             'official_split': 'challenging_test' if is_final else 'challenging_train',
             'img_width': genes['img_width'], 'completed_epochs': epochs, 'seed': task['seed'],
+            'trained_epochs': trained_epochs, 'maximum_epochs': maximum_epochs,
             'train_frame_step': training_step,
             'initialization': initialization, 'candidate_identity': candidate,
             'architecture_identity': architecture}
@@ -282,13 +305,14 @@ def execute(run, task_id):
             'candidate_hash': candidate, 'architecture_hash': architecture,
             'checkpoint_sha256': common.sha(weights), 'report': str(report),
             'training_seconds': training_seconds, 'img_width': genes['img_width'],
+            'selected_epoch': epochs, 'trained_epochs': trained_epochs,
             'elapsed_gpu_seconds': resource_record['elapsed_gpu_seconds'],
             'peak_memory': max(previous_peak,
                                common.read(allocation_stats)['peak_memory'] if allocation_stats.exists() else 0,
                                torch.cuda.max_memory_allocated()),
             'images_per_second': len(training_records) and sum(
                 common.read(Path(training_root) / 'done' / f'{s}.json')['frames']
-                for s, _ in training_records) * epochs / training_seconds})
+                for s, _ in training_records) * trained_epochs / training_seconds})
 
 
 def main():

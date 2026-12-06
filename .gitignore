@@ -98,3 +98,7 @@ sota/FRED_LLM_GE/phase1_detection/seeds/faster_rcnn_scratch/results/
 sota/FRED_LLM_GE/phase1_detection/seeds/faster_rcnn_scratch/final_results/
 sota/FRED_LLM_GE/phase1_detection/seeds/faster_rcnn_scratch/held_out_reports/
 sota/FRED_LLM_GE/phase1_detection/seeds/faster_rcnn_scratch/pareto_held_out_comparison/
+
+# Generated teammate handoff document
+/sota/FRED_LLM_GE/phase2/faster_rcnn_scratch/v2/Faster_RCNN_g05_slot4_p01_Seeds_5_to_10_Instructions.docx
+/sota/FRED_LLM_GE/phase2/faster_rcnn_scratch/v2/TEAM_DISTRIBUTED_P4_P6_INSTRUCTIONS.docx

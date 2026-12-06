@@ -53,3 +53,15 @@ From the repository root:
 The generator emits CSV/Markdown tables beside its images. For this collected
 output, those tables are relocated to the matching `reports/<run_tag>/` folder.
 The frozen finalist manifest is a copy of the authoritative run manifest.
+
+## Validation patience experiment (g05_slot4_p01)
+
+The separately authorized validation-selected final-only recipe uses 152 official
+challenging-training sequences at step 5 and the fixed 20 held-out sequences at
+step 10. Each seed (1–30) trains from random weights for at most 50 epochs, saving
+training/validation AP curves each epoch. Five consecutive epochs without a strict
+validation mAP50:95 improvement trigger stopping; the best checkpoint is tested
+once on all 59 official challenging-test sequences, every released frame.
+This differs from the earlier all-172 fixed-budget final recipe.
+See [VALIDATION_PATIENCE.md](v2/VALIDATION_PATIENCE.md) for identities, outputs,
+resumability and the launch command. Official-test scores never select the epoch.

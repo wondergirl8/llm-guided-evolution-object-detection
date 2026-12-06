@@ -113,3 +113,25 @@ def test_only_identical_previously_verified_exports_can_skip_duplicate_setup_sca
     common.write(marker, {'changed': True})
     with pytest.raises(ValueError, match='previously verified'):
         final_only.verify_reused_exports(exports, source)
+
+
+def test_fresh_fixed_fifteen_epoch_seed_batch(configured):
+    source,_,previous=configured
+    base=dict(previous,train=[['1','train']],validation=[['2','test']],prior_test_exposure='Fixture history')
+    p,_=final_only.configure(base,source,'g05_slot4_p01',15,8,
+                            final_seeds=[5,6,7,8,9,10],training_subset='152')
+    assert p['final_epochs']==15 and p['final_seeds']==[5,6,7,8,9,10]
+    assert p['final_train']==base['train'] and 'epoch_monitoring' not in p
+    assert p['final_train_frame_step']==5
+    with pytest.raises(ValueError,match='distinct'):
+        final_only.configure(base,source,'g05_slot4_p01',15,8,final_seeds=[5,5])
+
+
+def test_fresh_fixed_fifty_epoch_loss_batch(configured):
+    source,_,previous=configured
+    base=dict(previous,train=[['1','train']],validation=[['2','test']],prior_test_exposure='Fixture history')
+    p,_=final_only.configure(base,source,'g05_slot4_p01',50,8,
+        final_seeds=[3,4],training_subset='152',epoch_losses=True)
+    assert p['final_epochs']==50 and p['final_seeds']==[3,4]
+    assert p['epoch_losses'] and p['record_epoch_map']
+    assert 'epoch_monitoring' not in p and p['final_train']==base['train']

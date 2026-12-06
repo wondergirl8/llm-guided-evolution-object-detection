@@ -209,14 +209,30 @@ def main():
     parser.add_argument('--final-from', type=Path, help='Stopped search to use as final architecture source')
     parser.add_argument('--final-model')
     parser.add_argument('--final-epochs', type=int)
+    parser.add_argument('--epoch-losses', action='store_true')
+    parser.add_argument('--final-seeds', type=int, nargs='+')
+    parser.add_argument('--training-subset', choices=['152'])
+    parser.add_argument('--validation-patience', type=int, choices=[5, 10, 20],
+                        help='Use 152 train / 20 validation, score every epoch and select best validation checkpoint')
+    parser.add_argument('--only-seed', type=int, choices=[1])
+    parser.add_argument('--resume-held-job', help='Release the temporarily held source continuation after completion')
+    parser.add_argument('--continue-from', type=Path, help='Stopped compatible patience-5 run to continue with patience 10')
     parser.add_argument('--selection-generation', type=int, default=8)
     args = parser.parse_args()
+    if (args.epoch_losses or args.final_seeds is not None or args.training_subset is not None) and (args.command != 'launch' or not args.final_from):
+        parser.error('Epoch logging, seed batches and training subsets require a final-only launch')
+    if args.continue_from and (not args.final_from or args.validation_patience not in (10, 20)):
+        parser.error('--continue-from requires a final-only patience-10 or patience-20 launch')
+    if args.validation_patience and (args.command != 'launch' or not args.final_from):
+        parser.error('--validation-patience requires a final-only launch')
     if args.command == 'launch':
         if not args.tag:
             parser.error('--tag is required')
         if not args.submit:
             if args.final_from:
-                print('Final only:', args.final_model, args.final_epochs, 'epochs; seeds 1-30; all 172 step-5 train, all 59 every-frame test')
+                recipe = (f'152 step-5 train / 20 step-10 validation, patience {args.validation_patience}; test selected checkpoint on all 59'
+                          if args.validation_patience else f'{args.training_subset or 172} step-5 train, all 59 every-frame test')
+                print('Final only:', args.final_model, args.final_epochs, 'epoch budget; seeds', args.final_seeds or ([1] if args.only_seed else list(range(1,31))), recipe)
                 return
             if args.procedure_1280:
                 print('1280 only: smoke -> stock baseline -> initial population 8 -> generations 1-20 -> frozen Pareto + stock -> seeds 1-30, final train/test -> Welch report')
@@ -229,8 +245,14 @@ def main():
             if not args.final_model or not args.final_epochs or args.procedure_1280:
                 parser.error('Final-only launch requires --final-model and --final-epochs, without --procedure-1280')
             options = dict(source_run=args.final_from, model_id=args.final_model,
-                           epochs=args.final_epochs, cutoff=args.selection_generation)
+                           epochs=args.final_epochs, cutoff=args.selection_generation,
+                           validation_patience=args.validation_patience, continuation_from=args.continue_from,
+                           only_seed=args.only_seed, resume_held_job=args.resume_held_job,
+                           final_seeds=args.final_seeds, training_subset=args.training_subset, epoch_losses=args.epoch_losses)
         run = prepare(args.tag, procedure_1280=args.procedure_1280, final_options=options)
+        if args.continue_from:
+            from .continuation import migrate
+            migrate(run, args.continue_from)
         job = Slurm(run).submit('supervisor_launch', 'supervisor')
         common.write(run / 'launch.json', {'supervisor': job})
         print(f'Run: {run}\nSupervisor: {job}', flush=True)
