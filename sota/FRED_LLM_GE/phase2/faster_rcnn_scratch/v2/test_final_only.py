@@ -9,6 +9,19 @@ from sota.FRED_LLM_GE.phase1_detection import final_eval
 
 @pytest.fixture
 def configured(tmp_path):
+    source, run, p = make_configured(tmp_path)
+    state = common.read(run / 'state.json')
+    selected = common.read(run / 'protocol.json')['selected_architecture']
+    for seed in p['final_seeds']:
+        name = f'final_000_s{seed:02d}'
+        workflow.add_task(run, state, name, 'final', selected['genes'], seed=seed)
+        state['final_tasks'].append(name)
+    state['stage'] = 'final_training'
+    common.write(run / 'state.json', state)
+    return source, run, p
+
+
+def make_configured(tmp_path, final_seeds=None):
     source, run = tmp_path / 'source', tmp_path / 'final'
     genes = dict(genome.stock(1280), fpn_channels=128)
     model = 'g05_slot4_p01'
@@ -26,7 +39,7 @@ def configured(tmp_path):
     (source / 'checkpoints/global_gen_8.pkl').write_bytes(pickle.dumps({
         'GLOBAL_DATA': {model: {'fitness': fitness}}}))
     protocol = dict(membership, train_frame_step=5, train_root='/verified/final_train_step5', epochs=20)
-    p, _ = final_only.configure(protocol, source, model, 50, 8)
+    p, _ = final_only.configure(protocol, source, model, 50, 8, final_seeds=final_seeds)
     common.write(run / 'protocol.json', p)
     common.write(run / 'manifest.json', {'protocol_sha256': common.json_sha(run / 'protocol.json')})
     final_only.initialize(run)
@@ -39,8 +52,10 @@ def test_final_only_fifty_epochs_thirty_fresh_seeds_and_cutoff_authorization(con
     assert p['final_epochs'] == 50 and p['epochs'] == 20
     assert p['widths'] == [1280] and p['final_train_frame_step'] == 5
     assert state['generation'] == 8 and len(state['final_tasks']) == 30
-    assert {t['spec']['seed'] for t in state['tasks'].values()} == set(range(1, 31))
-    for name, task in state['tasks'].items():
+    assert {state['tasks'][name]['spec']['seed'] for name in state['final_tasks']} == set(range(1, 31))
+    assert state['tasks']['smoke']['spec']['kind'] == 'smoke'
+    for name in state['final_tasks']:
+        task = state['tasks'][name]
         assert task_epochs(p, task['spec']) == 50
         assert final_eval.faster_rcnn_command(run, name)[-1] == name
     assert task_epochs(p, {'kind': 'search'}) == 20
@@ -75,9 +90,45 @@ def test_final_only_launches_two_workers_and_never_proposes(configured):
     scheduler = Scheduler()
     state = common.read(run / 'state.json')
     workflow.advance(run, state, scheduler)
-    assert len(scheduler.submissions) == 2
     assert {r[1] for r in scheduler.submissions} == {'worker'}
+    assert [r[2] for r in scheduler.submissions] == state['final_tasks'][:2]
     assert state['stage'] == 'final_training'
+
+
+def test_final_only_smokes_before_submitting_seeds(tmp_path):
+    from .test_v2 import Scheduler
+    from .worker import task_identity
+    _, run, _ = make_configured(tmp_path, final_seeds=[5, 6])
+    state = common.read(run / 'state.json')
+    assert state['stage'] == 'smoke'
+    assert list(state['tasks']) == ['smoke']
+    assert state['final_tasks'] == []
+    scheduler = Scheduler()
+    workflow.advance(run, state, scheduler)
+    assert scheduler.submissions == [('smoke_a0', 'worker', 'smoke', None)]
+
+    manifest = common.read(run / 'manifest.json')
+    manifest.update(source_hashes={}, data_hashes={}, detector_versions={})
+    common.write(run / 'manifest.json', manifest)
+    task = common.read(run / 'tasks/smoke/task.json')
+    identity = task_identity(run, task, manifest)
+    common.write(run / 'tasks/smoke/result.json', {'status': 'complete', 'identity': identity})
+    scheduler.states['1'] = 'COMPLETED'
+    state = common.read(run / 'state.json')
+    workflow.advance(run, state, scheduler)
+    assert state['stage'] == 'final_training'
+    assert state['final_tasks'] == ['final_000_s05', 'final_000_s06']
+    assert [record[2] for record in scheduler.submissions[1:]] == state['final_tasks']
+
+
+def test_final_only_smoke_uses_exact_selected_model_source():
+    from pathlib import Path
+    from .worker import smoke_cases
+    source = Path(__file__).resolve().parents[1] / 'selected_model/g05_slot0_p01/source.py'
+    genes = genome.parse(source.read_text())
+    protocol = {'experiment': 'final_only',
+                'selected_architecture': {'search_id': 'g05_slot0_p01', 'genes': genes}}
+    assert smoke_cases(protocol) == [genes]
 
 
 def test_fifty_epoch_budget_survives_exact_batch_resume():
@@ -135,3 +186,34 @@ def test_fresh_fixed_fifty_epoch_loss_batch(configured):
     assert p['final_epochs']==50 and p['final_seeds']==[3,4]
     assert p['epoch_losses'] and p['record_epoch_map']
     assert 'epoch_monitoring' not in p and p['final_train']==base['train']
+
+
+@pytest.mark.parametrize('model,params', [('g05_slot0_p01', 38000725), ('g05_slot4_p01', 28957013)])
+def test_published_fixed50_requires_no_private_search_run(tmp_path, model, params):
+    from .cli import PUBLISHED_CUTOFF
+
+    protocol = dict(train_frame_step=5, train_root='/local/final_train_step5',
+                    train=[['1', 'train']], prior_test_exposure='Fixture history')
+    options = dict(source_run=None, model_id=model, epochs=50, cutoff=8, final_seeds=[5, 6],
+                   training_subset='152', epoch_losses=True, published_archive=PUBLISHED_CUTOFF)
+    p, source_paths = final_only.configure(protocol, **options)
+    result_path = PUBLISHED_CUTOFF.parents[2] / 'selected_model' / model / 'result.json'
+    assert set(source_paths) == {PUBLISHED_CUTOFF / f'{model}.py',
+                                 PUBLISHED_CUTOFF / 'manifest.json', result_path}
+    assert p['selected_architecture']['candidate_hash'] == common.read(result_path)['candidate_hash']
+    assert p['expected_params'] == params
+    assert p['final_seeds'] == [5, 6] and p['final_epochs'] == 50
+    assert p['final_train'] == protocol['train'] and 'epoch_monitoring' not in p
+    assert p['epoch_losses'] and p['record_epoch_map']
+    run = tmp_path / 'run'
+    common.write(run / 'protocol.json', p)
+    final_only.initialize(run)
+    state = common.read(run / 'state.json')
+    assert state['stage'] == 'smoke' and not state['final_tasks']
+    workflow.add_task(run, state, 'final_000_s05', 'final', p['selected_architecture']['genes'], seed=5)
+    state.update(stage='final_training', final_tasks=['final_000_s05'])
+    common.write(run / 'state.json', state)
+    common.write(run / 'manifest.json', {'protocol_sha256': common.json_sha(run / 'protocol.json')})
+    assert final_eval.faster_rcnn_command(run, 'final_000_s05')[-1] == 'final_000_s05'
+    with pytest.raises(ValueError, match='fresh fixed-50'):
+        final_only.configure(protocol, **dict(options, validation_patience=5))

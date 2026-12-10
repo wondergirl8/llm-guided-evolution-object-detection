@@ -76,20 +76,36 @@ def adapter_for(model, genes, family, initialization):
     return adapter
 
 
-def smoke(run, task_dir, protocol, identity):
-    from sota.FRED_LLM_GE.phase1_detection.seeds.faster_rcnn.train_eval import prepare_batch
-    from sota.FRED_LLM_GE.phase1_detection.seeds.faster_rcnn_scratch.network import state_sha256
-    from sota.FRED_LLM_GE.phase1_detection.candidate_runner import predict_frames
+def smoke_cases(protocol):
+    if protocol.get('experiment') == 'final_only':
+        selected = protocol.get('selected_architecture')
+        if not isinstance(selected, dict) or not isinstance(selected.get('genes'), dict):
+            raise ValueError('Final-only smoke requires the selected architecture genes')
+        return [selected['genes']]
     cases = [genome.stock(w) for w in protocol.get('widths', (640, 960, 1280))]
     largest = {k: values[-1] for group in genome.GROUPS.values() for k, values in group.items()}
     largest['anchor_ratios'] = [0.5, 1.0, 2.0]
     cases.append(largest)
+    return cases
+
+
+def smoke(run, task_dir, protocol, identity):
+    from sota.FRED_LLM_GE.phase1_detection.seeds.faster_rcnn.train_eval import prepare_batch
+    from sota.FRED_LLM_GE.phase1_detection.seeds.faster_rcnn_scratch.network import state_sha256
+    from sota.FRED_LLM_GE.phase1_detection.candidate_runner import predict_frames
+    selected = protocol.get('selected_architecture')
+    cases = smoke_cases(protocol)
     records = []
     for index, genes in enumerate(cases):
         if STOP:
             raise Paused('Smoke interrupted; rerun checks')
         width, height = genes['img_width'], round(720 * genes['img_width'] / 1280)
         model, init = build(genes, 0)
+        params = sum(p.numel() for p in model.parameters())
+        if selected is not None and genes == selected['genes'] and params != protocol['expected_params']:
+            raise ValueError('Smoke parameter count differs from the selected search archive')
+        if selected is not None and genome.resolved_identity(genes, model)[1] != selected['candidate_hash']:
+            raise ValueError('Smoke resolved identity differs from the selected search model')
         assert state_sha256(model) == init['initial_state_sha256']
         from sota.FRED_LLM_GE.phase1_detection.seeds.faster_rcnn_scratch.network import build_detector
         duplicate, repeated = build_detector(genome.config_from_genes(genes), seed=0)
@@ -125,7 +141,9 @@ def smoke(run, task_dir, protocol, identity):
         for frame in frames:
             for x1, y1, x2, y2 in frame['prediction']['boxes']:
                 assert 0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height
-        records.append({'width': width, 'largest': index == len(cases) - 1,
+        records.append({'model_id': selected['search_id'] if selected is not None else None,
+                        'params': params, 'width': width,
+                        'largest': selected is None and index == len(cases) - 1,
                         'peak_memory': torch.cuda.max_memory_allocated(), 'loss': loss.item()})
         common.write(task_dir / 'progress.json', {'smoke_cases': len(records)})
         del model, adapter, optimizer, loss
@@ -191,6 +209,8 @@ def execute(run, task_id):
         settings = dict(protocol['evaluation'], batch_size=2, img_width=genes['img_width'],
                         epochs=epochs, seed=task['seed'], test_frame_step=1,
                         events=protocol['events'])
+        if 'test_archive_root' in protocol:
+            settings['test_archive_root'] = protocol['test_archive_root']
         weights, progress = task_dir / 'model.pt', task_dir / 'training.pt'
         torch.cuda.reset_peak_memory_stats()
         training_seconds = 0.0
@@ -263,7 +283,9 @@ def execute(run, task_id):
                     predicted, ids = predict_test_split(adapter, model, [(sequence, folder)],
                                                         settings, 'cuda', task_dir)
                 else:
-                    data = load_exported_split(protocol['validation_root'], [(sequence, folder)], expected_step=10)
+                    data = load_exported_split(protocol['validation_root'], [(sequence, folder)],
+                                               expected_step=protocol.get('validation_export_step', 10),
+                                               frame_step=10)
                     predicted = predict_frames(adapter, model, data, settings, 'cuda')
                     ids = data['sample_ids']
                 return predicted, ids

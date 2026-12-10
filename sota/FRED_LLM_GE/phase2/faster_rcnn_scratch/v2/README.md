@@ -116,3 +116,162 @@ Matplotlib are still prerequisites; Git does not contain those runtime artifacts
 Pulling source updates does not change already frozen runs or retroactively add
 missing historical loss values. Existing runs need a validated migration rather
 than edits to their frozen protocols/checkpoint identities.
+
+## Team setup and fresh fixed-50 seed runs
+
+If you are running this for a teammate, confirm their task number and use
+their own checkout and FRED paths. Run the preview first and report the model,
+seeds, and any missing inputs. Submit only the assigned task after the budget
+and shared GPU capacity are approved. A successful preview verifies inputs.
+The Slurm smoke result is recorded separately after submission.
+
+### Choose the assignment
+
+| Task | Run-tag owner | Model | Seeds |
+| --- | --- | --- | --- |
+| 3 | `michelle_a` | P4 (`g05_slot4_p01`) | 5, 6 |
+| 4 | `ansh` | P6 (`g05_slot0_p01`) | 1, 2 |
+| 5 | `michelle_b` | P6 (`g05_slot0_p01`) | 3, 4 |
+| 6 | `richard` | P6 (`g05_slot0_p01`) | 5, 6 |
+
+Tasks 1–2 resume existing training state and require their checkpoint handoff.
+
+### Check the environments and data
+
+Run the commands below from `sota/FRED_LLM_GE` in your own clone of
+`richard-p6-seeds-5-6`. Check existing environments first.
+
+```bash
+bash ../../scripts/faster_rcnn/setup_team_v2.sh --check-only
+```
+
+If the environments are missing, check your available storage quota and run
+`bash ../../scripts/faster_rcnn/setup_team_v2.sh` to install them. An existing
+environment that fails verification needs its specific error diagnosed.
+
+The controller environment uses the repository-root `pyproject.toml` and
+`uv.lock`; the detector environment uses the Faster R-CNN `requirements.lock`
+and builds the CUDA 12.1.1 MMCV ops for H200 (`sm_90`). Existing environments
+are checked rather than silently replaced. The launch workflow expects these at
+the repository root as `.venv` and `.venv-faster-rcnn`.
+For this scratch workflow, setup skips downloading the separate COCO checkpoint;
+each seed and the architecture smoke test use random initialization.
+
+Reuse your existing FRED cache. Set `FRED_DATA_ROOT` to the directory containing
+`splits/` and `final_train_step5/` when it lives outside the default repository
+cache. The launcher uses a complete `search_val_step10/` export if available.
+Otherwise, it reads every other frame of the same 20 held-out sequences in
+`final_train_step5/`, which gives the step-10 sample without writing a second
+copy. Those 20 sequences are excluded from SGD. If you have the original FRED ZIPs, set
+`FRED_ARCHIVE_ROOT` to their parent directory so `final_eval.py` reads held-out
+frames and annotations from your `train/<id>.zip` and `test/<id>.zip`. With no ZIP
+path, held-out evaluation uses its existing temporary-download path. Preview
+checks the existing export files and submits nothing. Setup and preview do
+not build FRED exports. Setup installs several gigabytes of packages, so use
+a clone with enough space under your storage quota.
+
+The launcher uses the generation-8 architecture sources and manifest tracked
+in Git for P4 and P6. Each seed starts with random weights. Fresh Tasks 3–6
+need no access to another teammate's PACE storage.
+
+### Preview and submit
+
+Set `TASK` and `OWNER` from the same row in the assignment table. The commands
+below use Task 6 as the example.
+
+```bash
+# Set these only if using storage paths outside the defaults.
+# export FRED_DATA_ROOT=/path/to/existing/challenging-cache
+# export FRED_ARCHIVE_ROOT=/path/to/existing/fred-zips
+TASK=6
+OWNER=richard
+RUN_TAG="faster_rcnn_scratch_$(date +%Y%m%d)_eot0_v2_${OWNER}_task${TASK}_$(date +%H%M%S)"
+
+# Verifies the published selection and existing FRED data.
+bash ../../scripts/faster_rcnn/launch_team_v2.sh "$TASK" "$RUN_TAG" --preview
+
+# Only after coordinator approval of the budget and shared GPU capacity:
+bash ../../scripts/faster_rcnn/launch_team_v2.sh "$TASK" "$RUN_TAG" --submit
+```
+
+### Assign additional seeds
+
+A new teammate can use the same setup and existing FRED data for an approved
+seed batch. Agree on unused seed IDs in 1–30 for the chosen model before
+launching. The numbered launcher stays tied to the assignments above. For
+additional seeds, use the same fixed-50 profile directly. For example, to
+preview P6 seeds 7 and 8 from `sota/FRED_LLM_GE`:
+
+```bash
+RUN_TAG="faster_rcnn_scratch_$(date +%Y%m%d)_eot0_v2_p6_s07_s08_$(date +%H%M%S)"
+FRED_ARGS=()
+if [[ -n "${FRED_DATA_ROOT:-}" ]]; then
+  FRED_ARGS+=(--fred-data-root "$FRED_DATA_ROOT")
+fi
+if [[ -n "${FRED_ARCHIVE_ROOT:-}" ]]; then
+  FRED_ARGS+=(--fred-archive-root "$FRED_ARCHIVE_ROOT")
+fi
+PYTHONPATH=../.. ../../.venv/bin/python -m sota.FRED_LLM_GE.phase2.faster_rcnn_scratch.v2.cli \
+  launch --tag "$RUN_TAG" --published-fixed50 --selection-generation 8 \
+  --final-model g05_slot0_p01 --final-seeds 7 8 --final-epochs 50 \
+  --training-subset 152 --epoch-losses "${FRED_ARGS[@]}"
+```
+
+Use `g05_slot4_p01` for P4. Once the environment check and preview pass and
+the batch is approved, repeat the command with `--submit`.
+
+### Monitor and collect results
+
+After submission, monitor the frozen run from `sota/FRED_LLM_GE`:
+
+```bash
+squeue -u "$USER"
+PYTHONPATH=../.. ../../.venv/bin/python -m sota.FRED_LLM_GE.phase2.faster_rcnn_scratch.v2.cli \
+  status --run "../../fred_runs/$RUN_TAG"
+```
+
+Check `tasks/smoke/result.json` for `"status": "complete"`. The supervisor
+schedules the seeds after accepting that result. If the run reports `blocked`,
+inspect `status.json` for the reason and check `logs/` for the relevant Slurm
+output before retrying.
+
+Each seed directory (`tasks/final_000_s05/` and `tasks/final_000_s06/` for
+Task 6) contains the loss and mAP curves. It also contains the rolling
+`training.pt` checkpoint with model, optimizer, RNG, and batch position. Training
+updates it at initialization, every 200 steps or five minutes, at epoch
+boundaries, and on Slurm's shutdown signal. `model.pt` holds the completed
+epoch-50 weights used for official held-out evaluation.
+
+After both seeds finish, collect `reports/final_seed_samples.csv` and
+`manifest.json` for the cross-run analysis. The CSV contains one held-out
+result per seed for comparison with the baseline.
+
+The launcher uses the existing V2 CLI, which freezes code, protocol, data-marker
+hashes, and package versions in each run manifest. It requests one H200 GPU per
+worker and runs at most two workers for that run. It does not enforce a global
+GPU limit across users or independent runs. A final-only run now performs a
+GPU smoke task on the exact selected architecture—including loss/backward,
+checkpoint round-trip, prediction, and parameter-count checks—before scheduling
+the seed workers.
+
+These are the handoff's fixed-50 runs: each epoch logs evaluation-mode loss
+totals/components on the complete fixed training and validation partitions and
+training/validation mAP50 and mAP50:95. The final epoch is selected; there is no
+patience or early stopping. The separate PDF proposal for a matched-size clean
+training subset and validation-mAP early stopping is a different protocol and
+must not be mixed into these comparisons.
+
+The longer-term Welch analysis is a separate, 30-seed cohort per model being
+compared. These Task 3–6 runs contribute only their assigned seed pairs; their
+two-seed summaries are not a 30-seed result or a significance test. Preserve
+each seed's final-evaluation metrics together with its frozen run manifest, and
+only combine runs that match in model identity, training/validation/test
+partitions, initialization and epoch budget, evaluation protocol, and requested
+GPU class (currently H200). Do not combine these fixed-50 runs with the distinct
+`procedure1280` final-only protocol.
+
+Run the Python checks from `sota/FRED_LLM_GE` with the team controller:
+
+```bash
+PYTHONPATH=../.. ../../.venv/bin/python -m pytest -q phase2/faster_rcnn_scratch/v2
+```

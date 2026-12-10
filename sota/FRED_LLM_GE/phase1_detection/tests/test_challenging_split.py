@@ -85,14 +85,31 @@ def test_export_sequence_writes_frames_then_marks_done(tmp_path, monkeypatch):
         export_split.finalize([("120", "test"), ("121", "train")], root, val_frames=2)
 
 
-def test_predict_test_split_scores_every_streamed_frame(monkeypatch):
+@pytest.mark.parametrize("local_archive", [False, True])
+def test_predict_test_split_scores_every_streamed_frame(monkeypatch, tmp_path, local_archive):
     from sota.FRED_LLM_GE.phase1_detection import final_eval
 
     step_us = final_eval.STEP_US
     frames = [(Image.new("RGB", (80, 40)), i * step_us / 1_000_000) for i in (1, 2, 3)]
-    monkeypatch.setattr(final_eval, "sequence_frames", lambda *a, **k: iter(frames))
-    monkeypatch.setattr(final_eval, "load_annotations",
-                        lambda folder, seq, w, h: {3: [[1.0, 2.0, 11.0, 12.0]]})
+    settings = {"batch_size": 2, "test_frame_step": 1}
+    if local_archive:
+        from zipfile import ZipFile
+
+        settings["test_archive_root"] = str(tmp_path)
+        (tmp_path / "test").mkdir()
+        archive = tmp_path / "test/9.zip"
+        with ZipFile(archive, "w") as output:
+            output.writestr("9/coordinates.txt", "")
+        def read_archive(path, *args):
+            assert path == archive
+            return iter(frames)
+        monkeypatch.setattr(final_eval, "archive_frames", read_archive)
+        monkeypatch.setattr(final_eval, "sequence_frames",
+                            lambda *args, **kwargs: pytest.fail("unexpected remote frame access"))
+    else:
+        monkeypatch.setattr(final_eval, "sequence_frames", lambda *a, **k: iter(frames))
+        monkeypatch.setattr(final_eval, "load_annotations",
+                            lambda folder, seq, w, h: {3: [[1.0, 2.0, 11.0, 12.0]]})
 
     class Adapter:
         def predict(self, model, images, settings, device):
@@ -100,13 +117,12 @@ def test_predict_test_split_scores_every_streamed_frame(monkeypatch):
             return [(torch.tensor([[-5.0, 1.0, 90.0, 9.0]]), torch.tensor([0.9]))
                     for _ in images]
 
-    settings = {"batch_size": 2, "test_frame_step": 1}
     out, expected = final_eval.predict_test_split(Adapter(), None, [("9", "test")], settings,
                                                   "cpu", __import__("pathlib").Path("/tmp"))
     assert expected == ["test/9:1", "test/9:2", "test/9:3"]
     assert [f["sample_id"] for f in out] == expected
     assert out[0]["prediction"]["boxes"] == [[0.0, 1.0, 80, 9.0]]  # clipped to the frame
-    assert out[2]["target"]["boxes"] == [[1.0, 2.0, 11.0, 12.0]]
+    assert out[2]["target"]["boxes"] == ([] if local_archive else [[1.0, 2.0, 11.0, 12.0]])
 
 
 def test_search_set_holds_out_val_sequences(monkeypatch, tmp_path):

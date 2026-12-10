@@ -22,13 +22,18 @@ from fred_stream import REVISION, STEP_US, stream_event_frames  # noqa: E402
 from coco_adapter import parse_fred_annotation  # noqa: E402
 
 
-def load_annotations(split, sequence_id, width, height):
+def load_annotations(split, sequence_id, width, height, *, archive_path=None):
     """Read <seq>/coordinates.txt; return {frame_index: [[x1, y1, x2, y2], ...]}."""
-    from huggingface_hub import HfFileSystem
+    coordinates = f"{sequence_id}/coordinates.txt"
+    if archive_path is None:
+        from huggingface_hub import HfFileSystem
 
-    archive = f"datasets/GabrieleMagrini/FRED@{REVISION}/{split}/{sequence_id}.zip"
-    with HfFileSystem().open(archive, "rb") as handle:
-        text = zipfile.ZipFile(handle).read(f"{sequence_id}/coordinates.txt").decode()
+        archive = f"datasets/GabrieleMagrini/FRED@{REVISION}/{split}/{sequence_id}.zip"
+        with HfFileSystem().open(archive, "rb") as handle, zipfile.ZipFile(handle) as data:
+            text = data.read(coordinates).decode()
+    else:
+        with zipfile.ZipFile(archive_path) as data:
+            text = data.read(coordinates).decode()
     boxes = {}
     for line in text.splitlines():
         annotation = parse_fred_annotation(line)
@@ -125,7 +130,7 @@ class LazyImages:
         return torch.stack(frames)
 
 
-def load_exported_split(root, sequences, expected_step=None):
+def load_exported_split(root, sequences, expected_step=None, *, frame_step=None):
     """Frames written by export_split.py for these sequences, in the load_split format.
 
     Images stay on disk (LazyImages); boxes are the exact pixel boxes recorded
@@ -133,6 +138,11 @@ def load_exported_split(root, sequences, expected_step=None):
     """
     import json
 
+    stride = 1
+    if frame_step is not None:
+        if expected_step is None or frame_step <= 0 or frame_step % expected_step:
+            raise ValueError("Requested frame step must be a positive multiple of the export step")
+        stride = frame_step // expected_step
     root = Path(root)
     paths, boxes, sample_ids, size = [], [], [], None
     for sequence, folder in sequences:
@@ -149,7 +159,7 @@ def load_exported_split(root, sequences, expected_step=None):
         size = size or tuple(marker["size"])
         if tuple(marker["size"]) != size:
             raise ValueError(f"sequence {sequence} has frame size {marker['size']}, not {size}")
-        for record in marker["records"]:
+        for record in marker["records"][::stride]:
             if expected_step is not None and not (root / "images" / f"{record['name']}.png").is_file():
                 raise FileNotFoundError(f"Missing exported frame: {record['name']}")
             paths.append(root / "images" / f"{record['name']}.png")

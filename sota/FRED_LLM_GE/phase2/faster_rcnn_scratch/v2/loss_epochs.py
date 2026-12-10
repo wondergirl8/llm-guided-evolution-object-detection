@@ -24,6 +24,7 @@ def evaluate_partition(model, protocol, task_dir, identity, epoch, label, root, 
     from sota.FRED_LLM_GE.phase1_detection.proxy_data import load_exported_split
     from sota.FRED_LLM_GE.phase1_detection.adapters.faster_rcnn_scratch import resized_data
     from sota.FRED_LLM_GE.phase1_detection.seeds.faster_rcnn.train_eval import prepare_batch
+    export_step = protocol.get('validation_export_step', step) if label == 'validation' else step
     checkpoint=common.sha(task_dir/'training.pt')
     records=[]
     model.eval()
@@ -40,7 +41,7 @@ def evaluate_partition(model, protocol, task_dir, identity, epoch, label, root, 
         # independently so a restart does not change loss measurements.
         seed=int(hashlib.sha256(f'{identity}:{epoch}:{label}:{sequence}'.encode()).hexdigest()[:8],16)
         random.seed(seed);np.random.seed(seed);torch.manual_seed(seed);torch.cuda.manual_seed_all(seed)
-        data=resized_data(load_exported_split(root,[(sequence,folder)],expected_step=step),width)
+        data=resized_data(load_exported_split(root, [(sequence, folder)], expected_step=export_step, frame_step=step),width)
         sums={};samples=0
         with torch.no_grad():
             for start in range(0,len(data['images']),2):

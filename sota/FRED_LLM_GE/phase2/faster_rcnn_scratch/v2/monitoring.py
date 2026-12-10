@@ -119,7 +119,9 @@ def epoch_scores(run, task_dir, model, genes, protocol, identity, initialization
             if should_stop():
                 raise Paused('Continue epoch scoring by sequence')
             def predict():
-                data = load_exported_split(root, [(sequence, folder)], expected_step=step)
+                export_step = protocol.get('validation_export_step', step) if label == 'validation' else step
+                data = load_exported_split(root, [(sequence, folder)], expected_step=export_step,
+                                           frame_step=step)
                 with torch.no_grad():
                     return predict_frames(adapter, model, data, settings, 'cuda'), data['sample_ids']
             chunk = common.cached_predictions(directory / label / f'{sequence}.json',

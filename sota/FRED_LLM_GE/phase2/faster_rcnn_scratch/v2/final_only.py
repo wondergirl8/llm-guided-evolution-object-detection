@@ -28,42 +28,78 @@ def verify_reused_exports(exports, source_run):
                 raise ValueError('Final export dimensions differ')
 
 
-def configure(protocol, source_run, model_id, epochs, cutoff, validation_patience=None, continuation_from=None, only_seed=None, resume_held_job=None, final_seeds=None, training_subset=None, epoch_losses=False, task1_sources=None):
-    source_run = Path(source_run).resolve()
+def published_selection(archive, model_id, cutoff):
+    manifest = archive / 'manifest.json'
+    if model_id not in ('g05_slot0_p01', 'g05_slot4_p01') or cutoff != 8:
+        raise ValueError('Published fixed-50 selection is limited to P4 and P6 at cutoff 8')
+    matches = [row for row in common.read(manifest) if row['gene_id'] == model_id]
+    if len(matches) != 1 or not 0 <= int(matches[0]['generation']) <= cutoff:
+        raise ValueError('Model is absent from the published generation cutoff')
+    row = matches[0]
+    source = archive / f'{model_id}.py'
+    text = source.read_text()
+    genes = genome.parse(text)
+    sha = common.sha(source)
+    if sha != row['source_sha256'] or genes['img_width'] != 1280 or text != genome.render(genes):
+        raise ValueError('Published architecture source differs from the frozen selection')
+    result_path = archive.parents[2] / 'selected_model' / model_id / 'result.json'
+    result = common.read(result_path)
+    fitness = [float(row['mAP50']), float(row['mAP50_95']), int(row['params'])]
+    if result['status'] != 'complete' or result['fitness'] != fitness:
+        raise ValueError('Published search result differs from the generation cutoff manifest')
+    return {
+        'search_id': model_id, 'genes': genes, 'source_sha256': sha,
+        'candidate_hash': result['candidate_hash'], 'stock_control': False,
+        'validation_fitness': fitness,
+        'published_cutoff_manifest_sha256': common.sha(manifest),
+        'source_task': row['runtime_directory'],
+    }, [source, manifest, result_path]
+
+
+def configure(protocol, source_run, model_id, epochs, cutoff, validation_patience=None, continuation_from=None, only_seed=None, resume_held_job=None, final_seeds=None, training_subset=None, epoch_losses=False, task1_sources=None, published_archive=None):
     if type(epochs) is not int or epochs < 1:
         raise ValueError('Final epochs must be a positive integer')
     if protocol['train_frame_step'] != 5:
         raise ValueError('Final-only preparation requires the verified step-5 training export')
-    state = common.read(source_run / 'state.json')
-    if state['stage'] != 'stopped' or not (source_run / 'STOP').exists():
-        raise ValueError('Final-only evaluation requires a stopped source search')
-    checkpoint = source_run / 'checkpoints' / f'global_gen_{cutoff}.pkl'
-    archive = pickle.loads(checkpoint.read_bytes())['GLOBAL_DATA']
-    if model_id not in archive:
-        raise ValueError('Selected model was not scored by the approved generation cutoff')
-    task = state['tasks'][model_id]
-    result_path = source_run / 'tasks' / model_id / 'result.json'
-    result = common.read(result_path)
-    if task['status'] != 'complete' or result.get('status') != 'complete' or list(archive[model_id]['fitness']) != result['fitness']:
-        raise ValueError('Selected validation fitness differs from successful cutoff archive')
-    source = source_run / 'tasks' / model_id / 'source.py'
-    genes = genome.parse(source.read_text())
-    if genes != task['spec']['genes'] or genes['img_width'] != 1280:
-        raise ValueError('Selected model source or resolution differs')
-    original = common.read(source_run / 'protocol.json')
-    if (list(map(tuple, protocol['final_train'])) != list(map(tuple, original['final_train']))
-            or list(map(tuple, protocol['test'])) != list(map(tuple, original['test']))):
-        raise ValueError('Official final train/test membership changed')
-    selected = {'search_id': model_id, 'genes': genes,
-                'candidate_hash': result['candidate_hash'], 'source_sha256': common.sha(source),
-                'validation_fitness': result['fitness'], 'stock_control': False,
-                'source_run': str(source_run), 'source_checkpoint': str(checkpoint),
-                'source_checkpoint_sha256': common.sha(checkpoint),
-                'source_manifest_identity': common.json_sha(source_run / 'manifest.json')}
+    if published_archive is not None:
+        if (source_run is not None or epochs != 50 or training_subset != '152' or not epoch_losses
+                or any(value is not None for value in (validation_patience, continuation_from,
+                    only_seed, resume_held_job, task1_sources))):
+            raise ValueError('Published selection requires fresh fixed-50 training with epoch losses')
+        selected, source_paths = published_selection(published_archive, model_id, cutoff)
+    else:
+        source_run = Path(source_run).resolve()
+        state = common.read(source_run / 'state.json')
+        if state['stage'] != 'stopped' or not (source_run / 'STOP').exists():
+            raise ValueError('Final-only evaluation requires a stopped source search')
+        checkpoint = source_run / 'checkpoints' / f'global_gen_{cutoff}.pkl'
+        archive = pickle.loads(checkpoint.read_bytes())['GLOBAL_DATA']
+        if model_id not in archive:
+            raise ValueError('Selected model was not scored by the approved generation cutoff')
+        task = state['tasks'][model_id]
+        result_path = source_run / 'tasks' / model_id / 'result.json'
+        result = common.read(result_path)
+        if task['status'] != 'complete' or result.get('status') != 'complete' or list(archive[model_id]['fitness']) != result['fitness']:
+            raise ValueError('Selected validation fitness differs from successful cutoff archive')
+        source = source_run / 'tasks' / model_id / 'source.py'
+        genes = genome.parse(source.read_text())
+        if genes != task['spec']['genes'] or genes['img_width'] != 1280:
+            raise ValueError('Selected model source or resolution differs')
+        original = common.read(source_run / 'protocol.json')
+        if (list(map(tuple, protocol['final_train'])) != list(map(tuple, original['final_train']))
+                or list(map(tuple, protocol['test'])) != list(map(tuple, original['test']))):
+            raise ValueError('Official final train/test membership changed')
+        selected = {'search_id': model_id, 'genes': genes,
+                    'candidate_hash': result['candidate_hash'], 'source_sha256': common.sha(source),
+                    'validation_fitness': result['fitness'], 'stock_control': False,
+                    'source_run': str(source_run), 'source_checkpoint': str(checkpoint),
+                    'source_checkpoint_sha256': common.sha(checkpoint),
+                    'source_manifest_identity': common.json_sha(source_run / 'manifest.json')}
+        source_paths = [source, checkpoint]
     protocol = dict(protocol, experiment='final_only', widths=[1280],
                     selection_generation=cutoff, final_epochs=epochs,
                     final_seeds=list(range(1, 31)), selected_architecture=selected,
-                    expected_params=int(result['fitness'][2]),
+                    expected_params=int(selected['validation_fitness'][2]),
                     final_train_root=protocol['train_root'], final_train_frame_step=5,
                     scheduler_excluded_nodes=['atl1-1-03-014-16-0'],
                     approval_required_after_initial=False,
@@ -116,7 +152,7 @@ def configure(protocol, source_run, model_id, epochs, cutoff, validation_patienc
         protocol['task1_sources']={str(k):str(Path(v).resolve()) for k,v in task1_sources.items()}
         protocol['seed_epoch_budgets']={'1':100,'3':50}
         protocol['final_initialization']='Audited continuation from each seed latest SGD state; preserve optimizer/order/RNG'
-    return protocol, [source, checkpoint]
+    return protocol, source_paths
 
 
 def initialize(run):
@@ -135,15 +171,12 @@ def initialize(run):
         'protocol_sha256': common.json_sha(run / 'protocol.json'),
         'selection_policy': 'User-selected architecture frozen before official testing',
         'finalists': [selected], 'seeds': protocol['final_seeds']})
-    state = dict(stage='final_training', generation=protocol['selection_generation'],
+    state = dict(stage='smoke', generation=protocol['selection_generation'],
                  approved=True, tasks={}, seen={}, population=[], final_tasks=[])
-    for seed in protocol['final_seeds']:
-        name = f'final_000_s{seed:02d}'
-        workflow.add_task(run, state, name, 'final', selected['genes'], seed=seed)
-        state['final_tasks'].append(name)
+    workflow.add_task(run, state, 'smoke', 'smoke')
     common.write(run / 'state.json', state)
-    common.write(run / 'status.json', {'stage': 'final_training', 'generation': state['generation'],
-                                      'completed_tasks': 0, 'total_tasks': len(state['tasks']), 'reason': None})
+    common.write(run / 'status.json', {'stage': 'smoke', 'generation': state['generation'],
+                                      'completed_tasks': 0, 'total_tasks': 1, 'reason': None})
 
 
 def summarize(run, state):
@@ -192,6 +225,18 @@ def advance(run, state, scheduler):
         aggregate(run)
     if state['stage'] in workflow.TERMINAL:
         return
+    if state['stage'] == 'smoke':
+        if not workflow.check_required(state, ['smoke']):
+            if state['stage'] not in workflow.TERMINAL:
+                workflow.launch_pending(run, state, scheduler)
+            return
+        protocol = common.read(run / 'protocol.json')
+        selected = protocol['selected_architecture']
+        for seed in protocol['final_seeds']:
+            name = f'final_000_s{seed:02d}'
+            workflow.add_task(run, state, name, 'final', selected['genes'], seed=seed)
+            state['final_tasks'].append(name)
+        state['stage'] = 'final_training'
     if state['stage'] != 'final_training':
         raise ValueError('Final-only run cannot perform evolution')
     if workflow.check_required(state, state['final_tasks']):

@@ -122,7 +122,7 @@ try:
     from .adapters.ultralytics_yolo11 import UltralyticsYolo11Adapter, _ultralytics_device
     from .candidate_runner import code_revision, load_protocol, sha256_file
     from .export_split import dataset_parts, events_from_tag, events_suffix
-    from .fred_splits import challenging_split, sequence_frames
+    from .fred_splits import archive_frames, challenging_split, sequence_frames
     from .proxy_data import REVISION, STEP_US, load_annotations, load_exported_split
     from .result_contract import validate_gene_id
 except ImportError:
@@ -131,7 +131,7 @@ except ImportError:
     from adapters.ultralytics_yolo11 import UltralyticsYolo11Adapter, _ultralytics_device
     from candidate_runner import code_revision, load_protocol, sha256_file
     from export_split import dataset_parts, events_from_tag, events_suffix
-    from fred_splits import challenging_split, sequence_frames
+    from fred_splits import archive_frames, challenging_split, sequence_frames
     from proxy_data import REVISION, STEP_US, load_annotations, load_exported_split
     from result_contract import validate_gene_id
 
@@ -163,12 +163,21 @@ def predict_test_split(adapter, model, test, settings, device, report_dir):
     for number, (sequence, folder) in enumerate(test, 1):
         annotations, count = None, 0
         report = report_dir / f"bad_timestamps_test_{sequence}.csv"
-        for image, timestamp in sequence_frames(folder, sequence, report,
-                                                settings["test_frame_step"], report_dir / "downloads",
-                                                events=settings.get("events")):
+        archive_root = settings.get("test_archive_root")
+        events, step = settings.get("events"), settings["test_frame_step"]
+        if archive_root is None:
+            images = sequence_frames(folder, sequence, report, step, report_dir / "downloads",
+                                     events=events)
+        else:
+            archive = Path(archive_root) / folder / f"{sequence}.zip"
+            images = archive_frames(archive, folder, sequence, report, step, events)
+        for image, timestamp in images:
             image = image.convert("RGB")
             if annotations is None:
-                annotations = load_annotations(folder, sequence, *image.size)
+                if archive_root is None:
+                    annotations = load_annotations(folder, sequence, *image.size)
+                else:
+                    annotations = load_annotations(folder, sequence, *image.size, archive_path=archive)
             frame_index = round(timestamp * 1_000_000 / STEP_US)
             sample_id = f"{folder}/{sequence}:{frame_index}"
             expected.append(sample_id)

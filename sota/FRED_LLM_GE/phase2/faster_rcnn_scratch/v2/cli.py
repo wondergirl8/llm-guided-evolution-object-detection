@@ -14,6 +14,8 @@ from . import common, genome, workflow
 from .slurm import Slurm
 
 PROJECT = Path(__file__).resolve().parents[5]
+PUBLISHED_CUTOFF = (Path(__file__).resolve().parents[1] / 'evolved_architectures'
+                    / 'faster_rcnn_scratch_20261115_eot0_v2_1280procedure' / 'through_gen_8')
 MODULE = 'sota.FRED_LLM_GE.phase2.faster_rcnn_scratch.v2'
 EXIT_REQUESTED = False
 
@@ -34,7 +36,7 @@ def partition(train, test, validation_ids):
             [(s, f) for s, f in train if s in validation_ids])
 
 
-def prepare(tag, procedure_1280=False, final_options=None):
+def prepare(tag, procedure_1280=False, final_options=None, preview=False, data_root=None, archives=None):
     import yaml
     from sota.FRED_LLM_GE.phase1_detection.protocol_fingerprint import scratch_code_identity
     from sota.FRED_LLM_GE.phase1_detection.fred_splits import challenging_split
@@ -46,7 +48,11 @@ def prepare(tag, procedure_1280=False, final_options=None):
         raise FileExistsError('Use resume for an existing V2 run')
     original = yaml.safe_load((PROJECT / 'sota/FRED_LLM_GE/configs/phase1/protocol.yaml').read_text())
     challenging = original['challenging']
-    root = (PROJECT / 'sota/FRED_LLM_GE' / challenging['data_root']).resolve()
+    root = (data_root or PROJECT / 'sota/FRED_LLM_GE' / challenging['data_root']).resolve()
+    if final_options and final_options.get('published_archive') is not None:
+        for name in ('challenging_train_split.txt', 'challenging_test_split.txt', f'hf_folders_{REVISION}.json'):
+            if not (root / 'splits' / name).is_file():
+                raise FileNotFoundError(f'Missing existing FRED split metadata: {root / "splits" / name}')
     train, test = challenging_split(root)
     validation_ids = {str(s) for s in challenging['search']['val_sequences']}
     search, val = partition(train, test, validation_ids)
@@ -57,12 +63,22 @@ def prepare(tag, procedure_1280=False, final_options=None):
     final_root = root / 'final_train_step5'
     train_root = root / ('search_train_step50' if procedure_1280 else 'final_train_step5')
     validation_root = root / 'search_val_step10'
+    validation_export_step = 10
     # Reuse native-size exports; subset by official membership rather than copying images.
     exports = [(train_root, search if procedure_1280 else train, 50 if procedure_1280 else 5),
                (validation_root, val, 10)]
     if procedure_1280:
         exports.append((final_root, train, 5))
-    if final_options:
+    if final_options and final_options.get('published_archive') is not None:
+        if not all((validation_root / 'done' / f'{sequence}.json').is_file() for sequence, _ in val):
+            validation_root = final_root
+            validation_export_step = 5
+        exports = [(train_root, search, 5), (validation_root, val, validation_export_step)]
+        for (directory, members, step), sample_step, count in zip(exports, (5, 10), (99883, 6733)):
+            data = load_exported_split(directory, members, expected_step=step, frame_step=sample_step)
+            if data['orig_size'] != (1280, 720) or len(set(data['sample_ids'])) != count or len(data['sample_ids']) != count:
+                raise ValueError(f'{directory.name} differs from the fixed-50 FRED frame count or size')
+    elif final_options and final_options['source_run'] is not None:
         from .final_only import verify_reused_exports
         verify_reused_exports(exports, final_options['source_run'])
     else:
@@ -89,6 +105,15 @@ def prepare(tag, procedure_1280=False, final_options=None):
         'server_port': 8300 + int(genome.digest(tag)[:6], 16) % 1000,
         'model_path': os.getenv('LLMGE_MODEL_PATH', '/storage/ice-shared/vip-vvk/llm_storage/meta-llama/Llama-3.3-70B-Instruct/'),
     }
+    if validation_export_step != 10:
+        protocol['validation_export_step'] = validation_export_step
+    if archives is not None:
+        archives = archives.resolve(strict=True)
+        for sequence, folder in test:
+            path = archives / folder / f'{sequence}.zip'
+            if not path.is_file():
+                raise FileNotFoundError(f'Missing existing FRED test archive: {path}')
+        protocol['test_archive_root'] = str(archives)
     if procedure_1280:
         from .procedure1280 import configure
         protocol = configure(protocol, final_root)
@@ -96,6 +121,11 @@ def prepare(tag, procedure_1280=False, final_options=None):
         from .final_only import configure
         protocol, source_paths = configure(protocol, **final_options)
         data_hashes.update({str(p): common.sha(p) for p in source_paths})
+    if preview:
+        selected = protocol['selected_architecture']
+        print('Verified published selection, FRED exports and fixed-50 protocol:',
+              selected['search_id'], protocol['final_seeds'])
+        return
     run.mkdir(parents=True)
     code = run / 'code'
     sources = scratch_code_identity(PROJECT)
@@ -206,7 +236,12 @@ def main():
     parser.add_argument('--submit', action='store_true')
     parser.add_argument('--procedure-1280', action='store_true',
                         help='20-generation fixed-1280 search, frame step 50; final seeds 1-30')
-    parser.add_argument('--final-from', type=Path, help='Stopped search to use as final architecture source')
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--final-from', type=Path, help='Stopped search to use as final architecture source')
+    source.add_argument('--published-fixed50', action='store_true',
+                        help='Use the tracked generation-8 architecture and local FRED exports')
+    parser.add_argument('--fred-data-root', type=Path, help='Existing FRED exports and split metadata')
+    parser.add_argument('--fred-archive-root', type=Path, help='Existing FRED ZIPs under train/ and test/')
     parser.add_argument('--final-model')
     parser.add_argument('--final-epochs', type=int)
     parser.add_argument('--epoch-losses', action='store_true')
@@ -219,7 +254,12 @@ def main():
     parser.add_argument('--continue-from', type=Path, help='Stopped compatible patience-5 run to continue with patience 10')
     parser.add_argument('--selection-generation', type=int, default=8)
     args = parser.parse_args()
-    if (args.epoch_losses or args.final_seeds is not None or args.training_subset is not None) and (args.command != 'launch' or not args.final_from):
+    if (args.fred_data_root or args.fred_archive_root) and not args.published_fixed50:
+        parser.error('FRED path overrides require --published-fixed50')
+    final_selection = bool(args.final_from or args.published_fixed50)
+    if args.published_fixed50 and args.command != 'launch':
+        parser.error('--published-fixed50 requires launch')
+    if (args.epoch_losses or args.final_seeds is not None or args.training_subset is not None) and (args.command != 'launch' or not final_selection):
         parser.error('Epoch logging, seed batches and training subsets require a final-only launch')
     if args.continue_from and (not args.final_from or args.validation_patience not in (10, 20)):
         parser.error('--continue-from requires a final-only patience-10 or patience-20 launch')
@@ -228,7 +268,7 @@ def main():
     if args.command == 'launch':
         if not args.tag:
             parser.error('--tag is required')
-        if not args.submit:
+        if not args.submit and not args.published_fixed50:
             if args.final_from:
                 recipe = (f'152 step-5 train / 20 step-10 validation, patience {args.validation_patience}; test selected checkpoint on all 59'
                           if args.validation_patience else f'{args.training_subset or 172} step-5 train, all 59 every-frame test')
@@ -241,7 +281,7 @@ def main():
             print('Two training GPUs; 20 epochs; widths 640/960/1280; no automatic evolution approval.')
             return
         options = None
-        if args.final_from:
+        if final_selection:
             if not args.final_model or not args.final_epochs or args.procedure_1280:
                 parser.error('Final-only launch requires --final-model and --final-epochs, without --procedure-1280')
             options = dict(source_run=args.final_from, model_id=args.final_model,
@@ -249,7 +289,12 @@ def main():
                            validation_patience=args.validation_patience, continuation_from=args.continue_from,
                            only_seed=args.only_seed, resume_held_job=args.resume_held_job,
                            final_seeds=args.final_seeds, training_subset=args.training_subset, epoch_losses=args.epoch_losses)
-        run = prepare(args.tag, procedure_1280=args.procedure_1280, final_options=options)
+            if args.published_fixed50:
+                options['published_archive'] = PUBLISHED_CUTOFF
+        run = prepare(args.tag, procedure_1280=args.procedure_1280, final_options=options,
+                      preview=not args.submit, data_root=args.fred_data_root, archives=args.fred_archive_root)
+        if not args.submit:
+            return
         if args.continue_from:
             from .continuation import migrate
             migrate(run, args.continue_from)
