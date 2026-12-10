@@ -55,7 +55,8 @@ try:
 except ImportError:
     from final_eval import DEFAULT_PROTOCOL, FRED_DIR, challenging_split, load_protocol
     from fred_splits import downloaded_sequence
-from fred_events import load_events, render  # on sys.path via proxy_data
+from fred_events import (BACKGROUND, HEIGHT, NEGATIVE, POSITIVE, WIDTH,  # on sys.path via proxy_data
+                         load_events, render)
 
 FINAL_RUNS = "final_runs"
 # (name, window_us, final_runs/<run>/model.pt): YOLO11n at both windows, and the evolved model.
@@ -64,6 +65,11 @@ CONFIGS = (
     ("yolo11n_10ms", 10000, "yolo11n_raw_w10000_palette_sgd_seed1"),
     ("evolved_10ms", 10000, "xXxiNjKaQJ0ncqTsHWTkI5uE6m5_raw_w10000_palette_sgd_seed1"),
 )
+# Palette colours in BGR, the channel order the model is given.
+BACKGROUND_BGR, NEGATIVE_BGR, POSITIVE_BGR = (np.array(c[::-1], np.uint8)
+                                              for c in (BACKGROUND, NEGATIVE, POSITIVE))
+BACKGROUND_FRAME = np.empty((HEIGHT, WIDTH, 3), np.uint8)
+BACKGROUND_FRAME[:] = BACKGROUND_BGR
 WARMUP_FRAMES = 50  # timed but dropped: CUDA start-up and first-call allocation
 
 
@@ -92,8 +98,25 @@ def frame_ends(events, window_us, seconds):
     return list(range(start + window_us, stop + 1, window_us))
 
 
-def build_frame(events, t, end, window_us):
+def render_bgr(window):
+    """The palette frame of render(), drawn straight into BGR with one copy.
+
+    render() fills a new image, wraps it in a PIL image, and the caller copies it
+    back to numpy and again to flip RGB to BGR: three full 1280x720 copies per
+    frame. This copies a pre-filled background once and draws the events into it
+    with the same last-event-wins assignment, so the pixels are identical
+    (tests/test_live_latency.py checks it against render()).
+    """
+    image = BACKGROUND_FRAME.copy()
+    image[window["y"], window["x"]] = np.where((window["p"] == 1)[:, None],
+                                               POSITIVE_BGR, NEGATIVE_BGR)
+    return image
+
+
+def build_frame(events, t, end, window_us, fast=False):
     """BGR image of the events in (end - window_us, end), and how many events it holds.
+
+    fast draws with render_bgr instead of fred_events.render (same pixels).
 
     t is events["t"] as one contiguous array: a live buffer holds the recent
     events' times together. Searching the strided view events["t"] instead copies
@@ -101,6 +124,8 @@ def build_frame(events, t, end, window_us):
     detector would not have.
     """
     window = events[np.searchsorted(t, end - window_us, "right"):np.searchsorted(t, end, "left")]
+    if fast:
+        return render_bgr(window), len(window)
     image = np.asarray(render(window, end, window_us, "palette"))
     # Ultralytics reads numpy arrays as BGR, like final_eval's adapter passes them.
     return np.ascontiguousarray(image[..., ::-1]), len(window)
@@ -126,7 +151,7 @@ def time_config(model, events, window_us, settings, device):
     frames = []
     for end in frame_ends(events, window_us, settings["seconds"]):
         start = time.perf_counter()
-        bgr, count = build_frame(events, t, end, window_us)
+        bgr, count = build_frame(events, t, end, window_us, settings.get("fast_render", False))
         built = time.perf_counter()
         result = predict_frame(model, bgr, settings, sync)
         finished = time.perf_counter()
@@ -159,7 +184,7 @@ def run_paced(model, events, window_us, settings, device, pipelined):
         if wait > 0:
             time.sleep(wait)
         start = time.perf_counter()
-        bgr, count = build_frame(events, t, ends[k], window_us)
+        bgr, count = build_frame(events, t, ends[k], window_us, settings.get("fast_render", False))
         return bgr, count, (time.perf_counter() - start) * 1000
 
     def detect(k, bgr, count, build_ms):
@@ -282,6 +307,8 @@ def main():
     parser.add_argument("--live", action="store_true",
                         help="Release frames at their real times and compare sequential with "
                              "pipelined build + predict (takes --seconds of wall clock per run)")
+    parser.add_argument("--fast_render", action="store_true",
+                        help="Build frames with render_bgr (same pixels, one copy instead of three)")
     args = parser.parse_args()
     if args.device == "cpu" and os.environ.get("CUDA_VISIBLE_DEVICES"):
         raise SystemExit("gpu_unavailable: GPU allocated but CUDA is unavailable on this node")
@@ -299,7 +326,8 @@ def main():
         raise SystemExit(f"not challenging_test sequences: {unknown}")
     settings = {"img_width": challenging["final"]["img_width"], "eval_conf": proxy["eval_conf"],
                 "nms_iou": proxy["nms_iou"], "seconds": args.seconds,
-                "ultralytics_device": 0 if args.device.startswith("cuda") else "cpu"}
+                "ultralytics_device": 0 if args.device.startswith("cuda") else "cpu",
+                "fast_render": args.fast_render}
     configs = [c for c in CONFIGS if c[0] in args.configs]
     models = {}
     for name, _, run in configs:
@@ -352,7 +380,8 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"gpu": gpu, "node": node, "seconds_per_sequence": args.seconds,
                                "img_width": settings["img_width"], "batch_size": 1,
-                               "live": args.live, "results": results}, indent=2) + "\n")
+                               "live": args.live, "fast_render": args.fast_render,
+                               "results": results}, indent=2) + "\n")
     (print_paced_table if args.live else print_table)(results, gpu, node)
     print(f"\nSaved: {out}")
 

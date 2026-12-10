@@ -45,7 +45,7 @@ def test_each_frame_is_built_from_its_window_and_predicted_alone():
 def test_pipelining_keeps_up_when_build_and_model_each_fit_the_window(monkeypatch):
     import time
 
-    def slow_build(events, t, end, window_us):
+    def slow_build(*args):
         time.sleep(0.006)
         return np.zeros((2, 2, 3), np.uint8), 1
 
@@ -74,3 +74,23 @@ def test_pipelining_keeps_up_when_build_and_model_each_fit_the_window(monkeypatc
     assert summaries["sequential"]["delay_growth_ms"] > 50
     assert summaries["pipelined"]["keeps_up"]
     assert summaries["pipelined"]["frames_per_second_done"] > 90
+
+
+def test_the_fast_renderer_draws_exactly_the_reference_frame():
+    from fred_events import render
+
+    rng = np.random.default_rng(0)
+    n = 200_000  # dense enough that many pixels get several events of both polarities
+    events = np.zeros(n, dtype=[("x", "u2"), ("y", "u2"), ("p", "i2"), ("t", "i8")])
+    events["x"], events["y"] = rng.integers(0, 1280, n), rng.integers(0, 720, n)
+    events["p"], events["t"] = rng.integers(0, 2, n), np.sort(rng.integers(1, 10_000, n))
+    events["x"][:1000], events["y"][:1000] = 5, 7  # one pixel hit 1000 times
+    reference = np.asarray(render(events, 10_000, 10_000, "palette"))[..., ::-1]
+    assert np.array_equal(live_latency.render_bgr(events), reference)
+    t = np.ascontiguousarray(events["t"])
+    fast, count = live_latency.build_frame(events, t, 6_000, 3_000, fast=True)
+    slow, same = live_latency.build_frame(events, t, 6_000, 3_000)
+    assert np.array_equal(fast, slow) and count == same > 0
+    empty = events[:0]
+    assert np.array_equal(live_latency.render_bgr(empty),
+                          np.asarray(render(empty, 1, 1, "palette"))[..., ::-1])
