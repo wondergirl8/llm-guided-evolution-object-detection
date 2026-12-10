@@ -24,6 +24,13 @@ keep up; the newest event in a frame is "delay" old at detection, the oldest
 "window + delay". Decoding the camera's compressed events (ECF) is not timed:
 a camera driver delivers decoded events.
 
+With --live, frames are instead released at their real times (a frame every
+10 or 33.3 ms of wall clock, like a camera) and each config runs twice:
+"sequential" builds then predicts each frame in one thread, "pipelined" builds
+the next frame in a second thread while the model runs on the current one. The
+delay from each window closing to its detection is measured directly, and a
+config keeps up when that delay does not grow over the run.
+
 Scores do not depend on this: it measures speed only. Run it on one GPU type
 (e.g. H200) on several nodes, as the mentors asked, and compare nodes.
 """
@@ -31,7 +38,9 @@ Scores do not depend on this: it measures speed only. Run it on one GPU type
 import argparse
 import json
 import os
+import queue
 import statistics
+import threading
 import tempfile
 import time
 import zipfile
@@ -83,35 +92,141 @@ def frame_ends(events, window_us, seconds):
     return list(range(start + window_us, stop + 1, window_us))
 
 
+def build_frame(events, t, end, window_us):
+    """BGR image of the events in (end - window_us, end), and how many events it holds.
+
+    t is events["t"] as one contiguous array: a live buffer holds the recent
+    events' times together. Searching the strided view events["t"] instead copies
+    the whole recording on every call (~16 ms for 9M events), a cost a live
+    detector would not have.
+    """
+    window = events[np.searchsorted(t, end - window_us, "right"):np.searchsorted(t, end, "left")]
+    image = np.asarray(render(window, end, window_us, "palette"))
+    # Ultralytics reads numpy arrays as BGR, like final_eval's adapter passes them.
+    return np.ascontiguousarray(image[..., ::-1]), len(window)
+
+
+def predict_frame(model, bgr, settings, sync):
+    sync()
+    result = model.predict(bgr, imgsz=settings["img_width"], conf=settings["eval_conf"],
+                           iou=settings["nms_iou"], device=settings["ultralytics_device"],
+                           verbose=False)[0]
+    sync()
+    return result
+
+
+def gpu_sync(device):
+    return torch.cuda.synchronize if str(device).startswith("cuda") else (lambda: None)
+
+
 def time_config(model, events, window_us, settings, device):
     """Build and predict every frame of one sequence at one window; per-frame times in ms."""
-    sync = torch.cuda.synchronize if str(device).startswith("cuda") else (lambda: None)
-    # A live buffer holds the recent events with their times in one array. events["t"]
-    # is a strided view of the whole recording, and searching it copies all of it on
-    # every call (~16 ms for 9M events), a cost a live detector would not have.
+    sync = gpu_sync(device)
     t = np.ascontiguousarray(events["t"])
     frames = []
     for end in frame_ends(events, window_us, settings["seconds"]):
         start = time.perf_counter()
-        window = events[np.searchsorted(t, end - window_us, "right"):np.searchsorted(t, end, "left")]
-        image = np.asarray(render(window, end, window_us, "palette"))
-        # Ultralytics reads numpy arrays as BGR, like final_eval's adapter passes them.
-        bgr = np.ascontiguousarray(image[..., ::-1])
+        bgr, count = build_frame(events, t, end, window_us)
         built = time.perf_counter()
-        sync()
-        model_start = time.perf_counter()
-        result = model.predict(bgr, imgsz=settings["img_width"], conf=settings["eval_conf"],
-                               iou=settings["nms_iou"], device=settings["ultralytics_device"],
-                               verbose=False)[0]
-        sync()
+        result = predict_frame(model, bgr, settings, sync)
         finished = time.perf_counter()
         frames.append({
-            "build": (built - start) * 1000, "model": (finished - model_start) * 1000,
+            "build": (built - start) * 1000, "model": (finished - built) * 1000,
             **{stage: ms for stage, ms in result.speed.items()},
-            "events": len(window),
-            "boxes": len(result.boxes),
+            "events": count, "boxes": len(result.boxes),
         })
     return frames
+
+
+def run_paced(model, events, window_us, settings, device, pipelined):
+    """Release each frame at its real time and detect it; per-frame times and delay in ms.
+
+    Frame k's window closes (end_k - stream start) after the wall-clock start.
+    Sequential: one thread waits for the window, builds the frame, predicts it.
+    Pipelined: a second thread waits and builds frames into a short queue while
+    the main thread predicts, so the next frame is built during this one's
+    model run. delay = detection time - window close time.
+    """
+    sync = gpu_sync(device)
+    t = np.ascontiguousarray(events["t"])
+    ends = frame_ends(events, window_us, settings["seconds"])
+    origin = time.perf_counter() + 0.2
+    closes = [origin + (end - ends[0] + window_us) / 1_000_000 for end in ends]
+    records = [None] * len(ends)
+
+    def build(k):
+        wait = closes[k] - time.perf_counter()
+        if wait > 0:
+            time.sleep(wait)
+        start = time.perf_counter()
+        bgr, count = build_frame(events, t, ends[k], window_us)
+        return bgr, count, (time.perf_counter() - start) * 1000
+
+    def detect(k, bgr, count, build_ms):
+        start = time.perf_counter()
+        result = predict_frame(model, bgr, settings, sync)
+        done = time.perf_counter()
+        records[k] = {"build": build_ms, "model": (done - start) * 1000,
+                      "delay": (done - closes[k]) * 1000, "done": done, "events": count,
+                      "boxes": len(result.boxes)}
+
+    if not pipelined:
+        for k in range(len(ends)):
+            detect(k, *build(k))
+        return records
+    built = queue.Queue(maxsize=4)
+
+    def producer():
+        for k in range(len(ends)):
+            built.put((k, *build(k)))
+        built.put(None)
+
+    thread = threading.Thread(target=producer, daemon=True)
+    thread.start()
+    while (item := built.get()) is not None:
+        detect(*item)
+    thread.join()
+    return records
+
+
+def summarize_paced(name, window_us, run, schedule, records, sequences):
+    """records: one list per sequence from run_paced."""
+    window_ms = window_us / 1000
+    timed, drifts, rates = [], [], []
+    for frames in records:
+        frames = frames[WARMUP_FRAMES:] if len(frames) > 2 * WARMUP_FRAMES else frames
+        timed.extend(frames)
+        tenth = max(1, len(frames) // 10)
+        drifts.append(statistics.mean(f["delay"] for f in frames[-tenth:])
+                      - statistics.mean(f["delay"] for f in frames[:tenth]))
+        rates.append((len(frames) - 1) / (frames[-1]["done"] - frames[0]["done"]))
+    drift = max(drifts)
+    return {
+        "config": name, "schedule": schedule, "window_ms": window_ms,
+        "frames_per_second_needed": 1000 / window_ms, "model_run": run, "sequences": sequences,
+        "frames": len(timed),
+        "ms_per_frame": {key: stats([f[key] for f in timed]) for key in ("build", "model", "events")},
+        "delay_after_window_ms": stats([f["delay"] for f in timed]),
+        "delay_growth_ms": drift, "frames_per_second_done": min(rates),
+        # A pipeline that keeps up has a steady delay; one that falls behind adds
+        # about (step - window) per frame, so its delay climbs through the run.
+        "keeps_up": drift < window_ms,
+    }
+
+
+def print_paced_table(results, gpu, node):
+    print(f"\nreal-time replay on {gpu} ({node}), ms, mean (p95)")
+    header = ("config", "schedule", "build", "model", "fps done", "needed", "delay",
+              "growth", "keeps up")
+    print(" | ".join(f"{h:>12}" for h in header))
+    for r in results:
+        s, d = r["ms_per_frame"], r["delay_after_window_ms"]
+        cells = (r["config"], r["schedule"], f"{s['build']['mean']:.2f} ({s['build']['p95']:.2f})",
+                 f"{s['model']['mean']:.2f} ({s['model']['p95']:.2f})",
+                 f"{r['frames_per_second_done']:.0f}", f"{r['frames_per_second_needed']:.0f}",
+                 f"{d['mean']:.1f} ({d['p95']:.1f})", f"{r['delay_growth_ms']:.1f}",
+                 "yes" if r["keeps_up"] else "NO")
+        print(" | ".join(f"{c:>12}" for c in cells))
 
 
 def summarize(name, window_us, run, frames, sequences):
@@ -164,6 +279,9 @@ def main():
     parser.add_argument("--configs", nargs="*", default=[c[0] for c in CONFIGS],
                         choices=[c[0] for c in CONFIGS])
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--live", action="store_true",
+                        help="Release frames at their real times and compare sequential with "
+                             "pipelined build + predict (takes --seconds of wall clock per run)")
     args = parser.parse_args()
     if args.device == "cpu" and os.environ.get("CUDA_VISIBLE_DEVICES"):
         raise SystemExit("gpu_unavailable: GPU allocated but CUDA is unavailable on this node")
@@ -189,6 +307,12 @@ def main():
         if not checkpoint.is_file():
             raise SystemExit(f"{checkpoint} missing")
         models[name] = YOLO(str(checkpoint), task="detect")
+        if args.live:  # CUDA start-up and first-call allocation, before any frame is timed
+            for _ in range(20):
+                predict_frame(models[name], np.zeros((720, 1280, 3), np.uint8), settings,
+                              gpu_sync(args.device))
+    schedules = ("sequential", "pipelined")
+    paced = {(name, schedule): [] for name, _, _ in configs for schedule in schedules}
 
     frames = {name: [] for name, _, _ in configs}
     download_dir = Path(os.environ.get("TMPDIR", tempfile.gettempdir())) / "live_latency"
@@ -201,6 +325,15 @@ def main():
         print(f"sequence {sequence}: {len(events)} events loaded in {time.time() - load_start:.0f} s",
               flush=True)
         for name, window_us, _ in configs:
+            if args.live:
+                for schedule in schedules:
+                    records = run_paced(models[name], events, window_us, settings, args.device,
+                                        schedule == "pipelined")
+                    paced[name, schedule].append(records)
+                    print(f"  {name} {schedule}: {len(records)} frames, delay "
+                          f"{statistics.mean(f['delay'] for f in records):.1f} ms mean, "
+                          f"{records[-1]['delay']:.1f} ms at the end", flush=True)
+                continue
             timed = time_config(models[name], events, window_us, settings, args.device)
             frames[name].extend(timed)
             print(f"  {name}: {len(timed)} frames, build {statistics.mean(f['build'] for f in timed):.2f} ms,"
@@ -209,14 +342,18 @@ def main():
 
     gpu = torch.cuda.get_device_name(0) if args.device.startswith("cuda") else "cpu"
     node = os.environ.get("SLURMD_NODENAME", os.uname().nodename)
-    results = [summarize(name, window_us, run, frames[name], sequences)
-               for name, window_us, run in configs]
+    if args.live:
+        results = [summarize_paced(name, window_us, run, schedule, paced[name, schedule], sequences)
+                   for name, window_us, run in configs for schedule in schedules]
+    else:
+        results = [summarize(name, window_us, run, frames[name], sequences)
+                   for name, window_us, run in configs]
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"gpu": gpu, "node": node, "seconds_per_sequence": args.seconds,
                                "img_width": settings["img_width"], "batch_size": 1,
-                               "results": results}, indent=2) + "\n")
-    print_table(results, gpu, node)
+                               "live": args.live, "results": results}, indent=2) + "\n")
+    (print_paced_table if args.live else print_table)(results, gpu, node)
     print(f"\nSaved: {out}")
 
 
